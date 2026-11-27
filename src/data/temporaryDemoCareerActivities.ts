@@ -1,0 +1,222 @@
+import { ActiveTab, CareerActivityEvent } from "../types";
+
+/**
+ * TEMPORARY PROTOTYPE DATA
+ * ------------------------
+ * Isolated temporary career activity history for evaluating the Insights
+ * contribution calendar and daily 3D drill-down UX.
+ *
+ * Replace or delete this file when backend persistence is connected.
+ */
+
+function getRelativeDateKey(daysAgo: number): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - daysAgo);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export const TEMPORARY_DEMO_CAREER_ACTIVITIES: CareerActivityEvent[] = [
+  // Multi-contribution day (3 distinct contributions — yesterday)
+  {
+    id: "demo-act-1",
+    dateKey: getRelativeDateKey(1),
+    timestamp: "09:40 AM",
+    type: "resume_analyzed",
+    title: "Resume analyzed",
+    description: "Backend Systems Engineer · ATS Match 82%",
+    intensity: 4,
+    source: "resume",
+    skillsAffected: ["PostgreSQL", "API Design"],
+    metrics: [
+      { label: "ATS Match", value: "82%" },
+      { label: "Resume Strength", value: "84%" },
+    ],
+    evidence: [
+      "Quantified checkout query latency drop (-42%)",
+      "Added distributed caching impact bullets",
+    ],
+    impact: "Improved role alignment and technical signal for senior backend screening",
+    nextActionLabel: "Refine Resume & Keywords",
+    targetTab: ActiveTab.RESUME,
+  },
+  {
+    id: "demo-act-2",
+    dateKey: getRelativeDateKey(1),
+    timestamp: "02:15 PM",
+    type: "milestone_completed",
+    title: "PostgreSQL milestone completed",
+    description: "Advanced SQL Queries",
+    intensity: 3,
+    source: "roadmap",
+    skillsAffected: ["PostgreSQL"],
+    roadmapPhase: "Backend Data Modeling",
+    milestone: "Advanced SQL Queries",
+    metrics: [{ label: "Status", value: "Completed" }],
+    evidence: ["Roadmap milestone completed with composite index benchmarks"],
+    impact: "Backend readiness & relational query optimization fluency",
+    nextActionLabel: "Practice query optimization",
+    targetTab: ActiveTab.INSIGHTS,
+    insightsSection: "roadmap",
+  },
+  {
+    id: "demo-act-3",
+    dateKey: getRelativeDateKey(1),
+    timestamp: "05:30 PM",
+    type: "interview_practice",
+    title: "Copilot interview session",
+    description: "Technical score: 78 · Database & API scaling",
+    intensity: 3,
+    source: "copilot",
+    skillsAffected: ["PostgreSQL", "FastAPI"],
+    metrics: [{ label: "Technical Score", value: "78/100" }],
+    evidence: ["Completed 4-turn live architecture mock Q&A"],
+    impact: "Sharpened tradeoff explanations for read replicas and connection pooling",
+    nextActionLabel: "Continue mock practice",
+    targetTab: ActiveTab.COPILOT,
+  },
+
+  // Multi-contribution day (2 contributions — 4 days ago)
+  {
+    id: "demo-act-4",
+    dateKey: getRelativeDateKey(4),
+    timestamp: "11:10 AM",
+    type: "ats_scan_completed",
+    title: "ATS scan completed",
+    description: "Full-Stack Architect · Stripe target",
+    intensity: 3,
+    source: "resume",
+    skillsAffected: ["Python", "FastAPI"],
+    metrics: [
+      { label: "ATS Match", value: "76%" },
+      { label: "Keywords Surfaced", value: "4" },
+    ],
+    evidence: ["Identified missing idempotency & observability terms"],
+    impact: "Established baseline keyword coverage before bullet revisions",
+    nextActionLabel: "Review ATS Scan",
+    targetTab: ActiveTab.RESUME,
+  },
+  {
+    id: "demo-act-5",
+    dateKey: getRelativeDateKey(4),
+    timestamp: "04:05 PM",
+    type: "skill_improvement",
+    title: "Skill improvement: FastAPI",
+    description: "Async service validation & schema contracts",
+    intensity: 2,
+    source: "insights",
+    skillsAffected: ["FastAPI", "Python"],
+    metrics: [{ label: "Focus Area", value: "Async APIs" }],
+    evidence: ["Implemented typed Pydantic v2 validation module"],
+    impact: "Closed backend API contract gap highlighted in ATS audit",
+    nextActionLabel: "Inspect Skill Radar",
+    targetTab: ActiveTab.INSIGHTS,
+    insightsSection: "radar",
+  },
+
+  // Single-contribution days across the 12-week calendar
+  {
+    id: "demo-act-6",
+    dateKey: getRelativeDateKey(9),
+    timestamp: "01:20 PM",
+    type: "project_progress",
+    title: "Project progress: Rate Limiter",
+    description: "Token-bucket middleware & Redis benchmarks",
+    intensity: 3,
+    source: "roadmap",
+    skillsAffected: ["Redis", "Distributed Caching"],
+    metrics: [{ label: "Throughput", value: "14k req/s" }],
+    evidence: ["Added sliding-window benchmark harness to portfolio repo"],
+    impact: "Demonstrable systems reliability evidence for resume bullets",
+    nextActionLabel: "Update Resume Bullets",
+    targetTab: ActiveTab.RESUME,
+  },
+  {
+    id: "demo-act-7",
+    dateKey: getRelativeDateKey(15),
+    timestamp: "03:45 PM",
+    type: "roadmap_generated",
+    title: "Career roadmap generated",
+    description: "Full-Stack Engineer → Staff Systems Engineer",
+    intensity: 3,
+    source: "roadmap",
+    skillsAffected: ["PostgreSQL", "API Design"],
+    metrics: [
+      { label: "Structure", value: "3 Milestones Sets" },
+      { label: "Alignment", value: "Staff Track" },
+    ],
+    evidence: ["Tailored transition plan compiled from role objective"],
+    impact: "Sequenced weekly technical milestones toward target seniority",
+    nextActionLabel: "Open Career Roadmap",
+    targetTab: ActiveTab.INSIGHTS,
+    insightsSection: "roadmap",
+  },
+  {
+    id: "demo-act-8",
+    dateKey: getRelativeDateKey(22),
+    timestamp: "10:00 AM",
+    type: "learning_activity",
+    title: "Learning activity: SQL Indexing",
+    description: "B-tree vs. partial indexes & EXPLAIN ANALYZE",
+    intensity: 2,
+    source: "insights",
+    skillsAffected: ["PostgreSQL", "SQL"],
+    metrics: [{ label: "Study Session", value: "65 min" }],
+    evidence: ["Annotated 6 real query execution plans"],
+    impact: "Built foundation for Advanced SQL Queries milestone",
+    nextActionLabel: "Review Milestones",
+    targetTab: ActiveTab.INSIGHTS,
+    insightsSection: "roadmap",
+  },
+  {
+    id: "demo-act-9",
+    dateKey: getRelativeDateKey(31),
+    timestamp: "06:10 PM",
+    type: "copilot_session",
+    title: "Copilot strategy session",
+    description: "Reframing ownership scope for senior interviews",
+    intensity: 2,
+    source: "copilot",
+    skillsAffected: ["Technical Leadership"],
+    metrics: [{ label: "Session Focus", value: "STAR Stories" }],
+    evidence: ["Drafted 3 architecture ownership case studies"],
+    impact: "Improved narrative clarity around cross-team systems delivery",
+    nextActionLabel: "Open Copilot",
+    targetTab: ActiveTab.COPILOT,
+  },
+  {
+    id: "demo-act-10",
+    dateKey: getRelativeDateKey(43),
+    timestamp: "08:50 AM",
+    type: "resume_analyzed",
+    title: "Resume analyzed",
+    description: "Initial baseline audit · Senior Frontend",
+    intensity: 2,
+    source: "resume",
+    skillsAffected: ["TypeScript", "API Design"],
+    metrics: [{ label: "ATS Match", value: "71%" }],
+    evidence: ["Initial keyword & impact verb scan completed"],
+    impact: "Identified first-pass formatting and metric gaps",
+    nextActionLabel: "Open Resume Analyzer",
+    targetTab: ActiveTab.RESUME,
+  },
+  {
+    id: "demo-act-11",
+    dateKey: getRelativeDateKey(57),
+    timestamp: "04:30 PM",
+    type: "interview_practice",
+    title: "Interview practice: API Design",
+    description: "Idempotent webhook delivery walkthrough",
+    intensity: 1,
+    source: "copilot",
+    skillsAffected: ["API Design"],
+    metrics: [{ label: "Readiness", value: "Baseline" }],
+    evidence: ["Practiced failure-recovery & retry-backoff framing"],
+    impact: "Surfaced retry-queue edge cases to refine in follow-up prep",
+    nextActionLabel: "Open Copilot",
+    targetTab: ActiveTab.COPILOT,
+  },
+];

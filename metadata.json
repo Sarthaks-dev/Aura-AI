@@ -1,0 +1,6 @@
+{
+  "name": "Aura AI",
+  "description": "Precision Career Intelligence for the elite tech workforce with custom ATS scanners, skill gap radar analytics, and dynamic transition roadmaps.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
