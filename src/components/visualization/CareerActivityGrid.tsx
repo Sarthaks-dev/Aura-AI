@@ -1,10 +1,13 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CareerActivityEvent } from "../../types";
 
 interface CareerActivityGridProps {
   activities: CareerActivityEvent[];
   selectedDateKey: string | null;
+  isDrilldownOpen?: boolean;
   onSelectDate: (dateKey: string | null) => void;
+  onClearSelection?: () => void;
 }
 
 interface CalendarCell {
@@ -40,9 +43,21 @@ const WEEKS_TO_SHOW = 12;
 export default function CareerActivityGrid({
   activities,
   selectedDateKey,
+  isDrilldownOpen = false,
   onSelectDate,
+  onClearSelection,
 }: CareerActivityGridProps) {
   const [hoveredCellKey, setHoveredCellKey] = useState<string | null>(null);
+  const [tooltipPosition, setTooltipPosition] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    placement: "below" | "above";
+  } | null>(null);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const hoveredAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
 
   const eventsByDate = useMemo(() => {
     const map = new Map<string, CareerActivityEvent[]>();
@@ -112,13 +127,103 @@ export default function CareerActivityGrid({
   }, [eventsByDate]);
 
   const hoveredCell = useMemo(() => {
-    if (!hoveredCellKey) return null;
+    if (!hoveredCellKey || isDrilldownOpen) return null;
     for (const week of weeks) {
       const found = week.find((c) => c.dateKey === hoveredCellKey);
       if (found) return found;
     }
     return null;
-  }, [hoveredCellKey, weeks]);
+  }, [hoveredCellKey, isDrilldownOpen, weeks]);
+
+  const clearHover = useCallback(() => {
+    hoveredAnchorRef.current = null;
+    setHoveredCellKey(null);
+    setTooltipPosition(null);
+  }, []);
+
+  const updateTooltipPosition = useCallback(() => {
+    if (!hoveredCell || isDrilldownOpen) {
+      setTooltipPosition(null);
+      return;
+    }
+    const anchor = hoveredAnchorRef.current;
+    if (!anchor || !anchor.isConnected) {
+      setTooltipPosition(null);
+      return;
+    }
+
+    const rect = anchor.getBoundingClientRect();
+    const cardRect = cardRef.current?.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = cardRect
+      ? Math.min(Math.max(cardRect.width - 24, 240), vw - 24)
+      : Math.min(308, vw - 24);
+
+    const minLeft = cardRect ? Math.max(12, cardRect.left - 12) : 12;
+    const maxLeft = cardRect
+      ? Math.min(vw - width - 12, cardRect.right - width + 12)
+      : vw - width - 12;
+    const centeredLeft = rect.left + rect.width / 2 - width / 2;
+    const left =
+      maxLeft >= minLeft
+        ? Math.max(minLeft, Math.min(centeredLeft, maxLeft))
+        : Math.max(12, Math.min(centeredLeft, vw - width - 12));
+
+    const measuredHeight =
+      tooltipRef.current?.offsetHeight ||
+      (hoveredCell.events.length > 0
+        ? 46 + Math.min(3, hoveredCell.events.length) * 18
+        : 36);
+
+    const spaceBelow = vh - (rect.bottom + 8);
+    const spaceAbove = rect.top - 8;
+    const placement: "below" | "above" =
+      spaceBelow >= measuredHeight + 12 || spaceBelow >= spaceAbove ? "below" : "above";
+    const top = placement === "below" ? rect.bottom + 8 : rect.top - 8;
+
+    const next = {
+      left: Math.round(left),
+      top: Math.round(top),
+      width: Math.round(width),
+      placement,
+    };
+
+    setTooltipPosition((prev) =>
+      prev &&
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.width === next.width &&
+      prev.placement === next.placement
+        ? prev
+        : next
+    );
+  }, [hoveredCell, isDrilldownOpen]);
+
+  useEffect(() => {
+    if (isDrilldownOpen) {
+      clearHover();
+    }
+  }, [isDrilldownOpen, clearHover]);
+
+  useLayoutEffect(() => {
+    if (!hoveredCell) {
+      setTooltipPosition(null);
+      return;
+    }
+    updateTooltipPosition();
+  }, [hoveredCell, tooltipPosition?.placement, updateTooltipPosition]);
+
+  useEffect(() => {
+    if (!hoveredCell) return;
+    const handleReposition = () => updateTooltipPosition();
+    window.addEventListener("scroll", handleReposition, true);
+    window.addEventListener("resize", handleReposition);
+    return () => {
+      window.removeEventListener("scroll", handleReposition, true);
+      window.removeEventListener("resize", handleReposition);
+    };
+  }, [hoveredCell, updateTooltipPosition]);
 
   const getCellStyle = (cell: CalendarCell, isSelected: boolean, hasSelection: boolean) => {
     if (cell.isFuture) {
@@ -126,27 +231,31 @@ export default function CareerActivityGrid({
     }
 
     if (isSelected) {
-      return "bg-emerald-400/55 border-emerald-300 ring-2 ring-secondary/80 shadow-[0_0_12px_rgba(52,211,153,0.5)] scale-110 z-10 cursor-pointer";
+      return cell.events.length > 0
+        ? "bg-emerald-400/60 border-emerald-200 ring-2 ring-secondary/85 shadow-[0_0_12px_rgba(52,211,153,0.55)] scale-110 z-10 cursor-pointer"
+        : "bg-white/[0.12] border-white/65 ring-2 ring-white/45 scale-110 z-10 cursor-pointer";
     }
 
-    const dimClass = hasSelection ? "opacity-50 hover:opacity-100" : "";
+    const dimClass = hasSelection ? "opacity-55 hover:opacity-100" : "";
 
     switch (cell.maxIntensity) {
       case 4:
-        return `bg-emerald-400/60 border-emerald-300/60 hover:border-emerald-200 cursor-pointer ${dimClass}`;
+        return `bg-emerald-400/60 border-emerald-300/60 hover:border-emerald-200 hover:scale-110 cursor-pointer ${dimClass}`;
       case 3:
-        return `bg-emerald-500/42 border-emerald-400/45 hover:border-emerald-300 cursor-pointer ${dimClass}`;
+        return `bg-emerald-500/42 border-emerald-400/45 hover:border-emerald-300 hover:scale-110 cursor-pointer ${dimClass}`;
       case 2:
-        return `bg-emerald-500/26 border-emerald-400/32 hover:border-emerald-300 cursor-pointer ${dimClass}`;
+        return `bg-emerald-500/26 border-emerald-400/32 hover:border-emerald-300 hover:scale-110 cursor-pointer ${dimClass}`;
       case 1:
-        return `bg-emerald-500/14 border-emerald-400/22 hover:border-emerald-300 cursor-pointer ${dimClass}`;
+        return `bg-emerald-500/14 border-emerald-400/22 hover:border-emerald-300 hover:scale-110 cursor-pointer ${dimClass}`;
       default:
-        return `bg-white/[0.035] border-white/[0.06] hover:border-white/[0.16] ${dimClass}`;
+        return `bg-white/[0.035] border-white/[0.06] hover:border-white/[0.22] cursor-pointer ${dimClass}`;
     }
   };
 
   return (
     <div
+      ref={cardRef}
+      onMouseLeave={clearHover}
       className="glass-panel-primary rounded-2xl p-4 sm:p-5 flex flex-col gap-3.5 relative w-full lg:w-[320px] xl:w-[336px] shrink-0"
       id="insights-activity-section"
     >
@@ -219,16 +328,19 @@ export default function CareerActivityGrid({
                         disabled={cell.isFuture}
                         aria-label={ariaText}
                         aria-pressed={isSelected}
-                        onMouseEnter={() => setHoveredCellKey(cell.dateKey)}
-                        onMouseLeave={() => setHoveredCellKey(null)}
-                        onFocus={() => setHoveredCellKey(cell.dateKey)}
-                        onBlur={() => setHoveredCellKey(null)}
+                        onMouseEnter={(e) => {
+                          hoveredAnchorRef.current = e.currentTarget;
+                          setHoveredCellKey(cell.dateKey);
+                        }}
+                        onMouseLeave={clearHover}
+                        onFocus={(e) => {
+                          hoveredAnchorRef.current = e.currentTarget;
+                          setHoveredCellKey(cell.dateKey);
+                        }}
+                        onBlur={clearHover}
                         onClick={() => {
-                          if (!hasEvents) {
-                            if (selectedDateKey) onSelectDate(null);
-                            return;
-                          }
-                          onSelectDate(isSelected ? null : cell.dateKey);
+                          clearHover();
+                          onSelectDate(isSelected && isDrilldownOpen ? null : cell.dateKey);
                         }}
                         className={`relative w-3.5 h-3.5 rounded-[3px] border transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/80 ${getCellStyle(
                           cell,
@@ -265,39 +377,75 @@ export default function CareerActivityGrid({
         </div>
 
         <span className="tabular-nums">
-          {activities.length} {activities.length === 1 ? "action" : "actions"} · {activeDaysCount}d
+          {activities.length === 0
+            ? "No activity yet"
+            : `${activities.length} ${activities.length === 1 ? "action" : "actions"} · ${activeDaysCount}d`}
         </span>
       </div>
 
-      {/* Compact Floating Hover Tooltip (Zero Layout Shift) */}
-      {hoveredCell && (
-        <div
-          role="tooltip"
-          className="pointer-events-none hidden sm:block absolute left-3 right-3 -bottom-2 translate-y-full z-40 glass-tooltip rounded-xl px-3 py-2 animate-fade-blur"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-mono-sm text-[10px] text-secondary font-semibold tabular-nums">
-              {hoveredCell.dateLabel}
-            </span>
-            <span className="font-mono-sm text-[10px] text-on-surface-variant tabular-nums">
-              {hoveredCell.events.length === 0
-                ? "No activity"
-                : `${hoveredCell.events.length} ${
-                    hoveredCell.events.length === 1 ? "contribution" : "contributions"
-                  }`}
-            </span>
-          </div>
-          {hoveredCell.events.length > 0 && (
-            <ul className="mt-1 pt-1 border-t border-white/[0.08] flex flex-col gap-0.5">
-              {hoveredCell.events.slice(0, 3).map((ev) => (
-                <li key={ev.id} className="text-[11px] text-on-surface truncate">
-                  • {ev.title}
-                </li>
-              ))}
-            </ul>
-          )}
+      {/* Selected Day Persistence Bar (All viewports) */}
+      {selectedDateKey && (
+        <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/[0.08] text-[11px] animate-fade-blur">
+          <span className="text-on-surface-variant truncate">
+            Selected:{" "}
+            <strong className="text-secondary font-medium tabular-nums">
+              {formatReadableDateKey(selectedDateKey)}
+            </strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => (onClearSelection ? onClearSelection() : onSelectDate(null))}
+            aria-label="Clear selected calendar day"
+            className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant hover:text-on-surface cursor-pointer rounded px-1.5 py-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+          >
+            Clear
+          </button>
         </div>
       )}
+
+      {/* Portaled Hover / Focus Detail Tooltip (Escapes backdrop-filter stacking context & parent clipping) */}
+      {hoveredCell &&
+        tooltipPosition &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={tooltipRef}
+            role="tooltip"
+            style={{
+              left: `${tooltipPosition.left}px`,
+              top: `${tooltipPosition.top}px`,
+              width: `${tooltipPosition.width}px`,
+              transform:
+                tooltipPosition.placement === "above" ? "translateY(-100%)" : undefined,
+            }}
+            className="pointer-events-none hidden sm:block fixed z-40"
+          >
+            <div className="glass-tooltip rounded-xl px-3 py-2 animate-fade-blur">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-sm text-[10px] text-secondary font-semibold tabular-nums">
+                  {hoveredCell.dateLabel}
+                </span>
+                <span className="font-mono-sm text-[10px] text-on-surface-variant tabular-nums">
+                  {hoveredCell.events.length === 0
+                    ? "No activity"
+                    : `${hoveredCell.events.length} ${
+                        hoveredCell.events.length === 1 ? "contribution" : "contributions"
+                      }`}
+                </span>
+              </div>
+              {hoveredCell.events.length > 0 && (
+                <ul className="mt-1 pt-1 border-t border-white/[0.08] flex flex-col gap-0.5">
+                  {hoveredCell.events.slice(0, 3).map((ev) => (
+                    <li key={ev.id} className="text-[11px] text-on-surface truncate">
+                      • {ev.title}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

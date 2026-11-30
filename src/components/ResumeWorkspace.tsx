@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from "react";
+import { useState, useRef, useMemo, type ChangeEvent, type DragEvent } from "react";
 import {
   AlertCircle,
   ArrowRight,
@@ -9,18 +9,25 @@ import {
   Clock,
   Copy,
   FileText,
+  Info,
   Layers,
   Loader2,
   Radar,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Target,
+  Trash2,
   TrendingUp,
+  Upload,
   X,
 } from "lucide-react";
-import { ActiveTab, ResumeAnalysisResult, ScanSnapshot } from "../types";
+import { ActiveTab, CareerTargetProfile, ResumeAnalysisResult, ScanSnapshot } from "../types";
+import { SAMPLE_RESUME_TEXT } from "../data";
 import AnimatedMetricValue from "./ui/AnimatedMetricValue";
 import { useCursorSpotlight } from "./ui/useCursorSpotlight";
+import { extractTextFromPdfFile } from "../utils/pdfExtractor";
+import { analyzeResumeDeterministically } from "../utils/resumeMetrics";
 
 export const RESUME_SCAN_STEPS = [
   "Parsing resume structure...",
@@ -31,6 +38,12 @@ export const RESUME_SCAN_STEPS = [
   "Prioritizing skill gap recommendations...",
 ];
 
+export interface UploadedResumeMeta {
+  name: string;
+  pageCount: number;
+  sizeBytes: number;
+}
+
 interface ResumeWorkspaceProps {
   resumeText: string;
   onChangeResumeText: (value: string) => void;
@@ -40,14 +53,24 @@ interface ResumeWorkspaceProps {
   onChangeTargetCompany: (value: string) => void;
   experienceLevel?: string;
   onChangeExperienceLevel?: (value: string) => void;
+  recentTargets?: CareerTargetProfile[];
+  onSelectRecentTarget?: (target: {
+    targetRole: string;
+    targetCompany: string;
+    experienceLevel?: string;
+  }) => void;
   isScanning: boolean;
   scanStep: number;
   analysisResult: ResumeAnalysisResult | null;
   scanError: string | null;
+  scanNotice?: string | null;
   hasScannedResume?: boolean;
   scanHistory?: ScanSnapshot[];
+  uploadedResumeFile?: UploadedResumeMeta | null;
+  onChangeUploadedResumeFile?: (file: UploadedResumeMeta | null) => void;
   onRunScan: () => void;
   onDismissError?: () => void;
+  onDismissNotice?: () => void;
   onNavigate?: (tab: ActiveTab, options?: { insightsSection?: "radar" | "roadmap" }) => void;
 }
 
@@ -69,14 +92,20 @@ export default function ResumeWorkspace({
   onChangeTargetCompany,
   experienceLevel = "",
   onChangeExperienceLevel,
+  recentTargets = [],
+  onSelectRecentTarget,
   isScanning,
   scanStep,
   analysisResult,
   scanError,
+  scanNotice = null,
   hasScannedResume = false,
   scanHistory = [],
+  uploadedResumeFile,
+  onChangeUploadedResumeFile,
   onRunScan,
   onDismissError,
+  onDismissNotice,
   onNavigate,
 }: ResumeWorkspaceProps) {
   const [copiedBulletIdx, setCopiedBulletIdx] = useState<number | null>(null);
@@ -85,9 +114,24 @@ export default function ResumeWorkspace({
   const [expandedBreakdown, setExpandedBreakdown] = useState<"match" | "strength" | null>(null);
   const [expandedCompareIdx, setExpandedCompareIdx] = useState<number | null>(null);
   const [lockedOutputHeight, setLockedOutputHeight] = useState<number | null>(null);
+  const [localUploadedFile, setLocalUploadedFile] = useState<UploadedResumeMeta | null>(null);
+  const [isExtractingPdf, setIsExtractingPdf] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const outputColumnRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const spotlight = useCursorSpotlight();
+
+  const activeUploadedFile =
+    uploadedResumeFile !== undefined ? uploadedResumeFile : localUploadedFile;
+  const setActiveUploadedFile = (next: UploadedResumeMeta | null) => {
+    if (onChangeUploadedResumeFile) {
+      onChangeUploadedResumeFile(next);
+    } else {
+      setLocalUploadedFile(next);
+    }
+  };
 
   const companyOptions =
     TARGET_COMPANIES.includes(targetCompany) || !targetCompany
@@ -103,6 +147,77 @@ export default function ResumeWorkspace({
       }
     }
     onRunScan();
+  };
+
+  const processPdfFile = async (file: File) => {
+    setUploadError(null);
+    setIsExtractingPdf(true);
+    try {
+      const extracted = await extractTextFromPdfFile(file);
+      onChangeResumeText(extracted.text);
+      setActiveUploadedFile({
+        name: extracted.fileName,
+        pageCount: extracted.pageCount,
+        sizeBytes: extracted.fileSizeBytes,
+      });
+    } catch (error) {
+      setUploadError(
+        error instanceof Error
+          ? error.message
+          : "Unable to extract text from the selected PDF."
+      );
+    } finally {
+      setIsExtractingPdf(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  };
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void processPdfFile(file);
+    }
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!isExtractingPdf && !isScanning) {
+      setIsDraggingFile(true);
+    }
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (isExtractingPdf || isScanning) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void processPdfFile(file);
+    }
+  };
+
+  const handleRemoveUploadedPdf = () => {
+    setActiveUploadedFile(null);
+    setUploadError(null);
+    onChangeResumeText("");
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+    editorRef.current?.focus();
+  };
+
+  const handleClearEditorText = () => {
+    setUploadError(null);
+    onChangeResumeText("");
+    editorRef.current?.focus();
   };
 
   const copyBullet = (text: string, index: number) => {
@@ -138,16 +253,20 @@ export default function ResumeWorkspace({
     return { words, lines: lines.length, bullets };
   }, [resumeText]);
 
-  const targetSummary = [
-    targetRole.trim() || "Target role unset",
-    targetCompany.trim(),
-    experienceLevel.trim(),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const deterministicReport = useMemo(
+    () => analyzeResumeDeterministically(resumeText, analysisResult?.atsKeywords ?? []),
+    [resumeText, analysisResult?.atsKeywords]
+  );
+
+  const hasTarget = Boolean(targetRole.trim() || targetCompany.trim());
+  const targetSummary = hasTarget
+    ? [targetRole.trim() || "Role unset", targetCompany.trim(), experienceLevel.trim()]
+        .filter(Boolean)
+        .join(" · ")
+    : "No career target selected";
 
   const isQuotaError = Boolean(
-    scanError && /rate\s*limit|quota|429|resource_exhausted/i.test(scanError)
+    scanError && /rate\s*limit|quota|429|resource_exhausted|temporarily unavailable/i.test(scanError)
   );
 
   const getMatchTierLabel = (score: number) => {
@@ -196,7 +315,7 @@ export default function ResumeWorkspace({
           <button
             type="button"
             onClick={handleScan}
-            disabled={isScanning || !canScan}
+            disabled={isScanning || isExtractingPdf || !canScan}
             className="magnetic-btn px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold text-on-primary flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/75"
           >
             {isScanning ? (
@@ -309,6 +428,9 @@ export default function ResumeWorkspace({
                     onChange={(e) => onChangeTargetCompany(e.target.value)}
                     className="glass-input rounded-xl px-3 py-2 text-xs sm:text-sm cursor-pointer"
                   >
+                    <option value="" className="bg-background">
+                      Select company
+                    </option>
                     {companyOptions.map((c) => (
                       <option key={c} value={c} className="bg-background">
                         {c}
@@ -340,10 +462,28 @@ export default function ResumeWorkspace({
                   </div>
                 )}
               </div>
+
+              {recentTargets.length > 0 && onSelectRecentTarget && (
+                <div className="mt-3.5 pt-3 border-t border-white/[0.07] flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant mr-1">
+                    Recent:
+                  </span>
+                  {recentTargets.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onSelectRecentTarget(item)}
+                      className="glass-control px-2 py-1 rounded-lg text-[11px] text-on-surface-variant hover:text-secondary cursor-pointer truncate max-w-[200px]"
+                    >
+                      {item.targetRole} — {item.targetCompany}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Distinct Document Editing Surface */}
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-3 px-0.5">
                 <label
                   htmlFor="resume-plain-text"
@@ -351,12 +491,139 @@ export default function ResumeWorkspace({
                 >
                   <span>Resume Document</span>
                 </label>
-                <span className="font-mono-sm text-[11px] text-on-surface-variant tabular-nums">
-                  {documentMetrics.words > 0
-                    ? `${documentMetrics.words} words · ${documentMetrics.lines} lines`
-                    : "Empty document"}
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono-sm text-[11px] text-on-surface-variant tabular-nums">
+                    {documentMetrics.words > 0
+                      ? `${documentMetrics.words} words · ${documentMetrics.lines} lines`
+                      : "Empty document"}
+                  </span>
+                  {!activeUploadedFile && resumeText.trim().length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeResumeText(SAMPLE_RESUME_TEXT)}
+                      disabled={isScanning || isExtractingPdf}
+                      className="text-[11px] font-medium text-secondary hover:underline transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:underline"
+                    >
+                      Load sample
+                    </button>
+                  )}
+                  {!activeUploadedFile && resumeText.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearEditorText}
+                      disabled={isScanning || isExtractingPdf}
+                      className="text-[11px] font-medium text-on-surface-variant hover:text-error transition-colors cursor-pointer disabled:opacity-40 focus-visible:outline-none focus-visible:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
               </div>
+
+              {/* Compact PDF Resume Upload Row */}
+              <div
+                onDragOver={handleDragOver}
+                onDragLeave={handleDragLeave}
+                onDrop={handleDrop}
+                className={`rounded-xl px-3.5 py-2.5 border transition-all duration-150 flex flex-wrap items-center justify-between gap-2.5 ${
+                  isDraggingFile
+                    ? "bg-emerald-500/12 border-emerald-400/55 shadow-[0_0_20px_-8px_rgba(16,185,129,0.35)]"
+                    : "glass-card"
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  onChange={handleFileInputChange}
+                  className="sr-only"
+                  aria-label="Upload resume PDF"
+                />
+
+                {isExtractingPdf ? (
+                  <div className="flex items-center gap-2 text-xs text-secondary py-0.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="font-medium">Extracting text from PDF...</span>
+                  </div>
+                ) : activeUploadedFile ? (
+                  <>
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="w-7 h-7 rounded-lg bg-emerald-500/14 border border-emerald-400/28 flex items-center justify-center text-secondary shrink-0">
+                        <FileText className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-on-surface truncate">
+                          {activeUploadedFile.name}
+                        </div>
+                        <div className="font-mono-sm text-[10px] text-on-surface-variant tabular-nums">
+                          {activeUploadedFile.pageCount}{" "}
+                          {activeUploadedFile.pageCount === 1 ? "page" : "pages"} ·{" "}
+                          {Math.max(1, Math.round(activeUploadedFile.sizeBytes / 1024))} KB
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={isScanning}
+                        className="glass-control px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-on-surface hover:text-secondary inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                      >
+                        <RefreshCw className="w-3 h-3 text-secondary" />
+                        <span>Replace</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRemoveUploadedPdf}
+                        disabled={isScanning}
+                        aria-label={`Remove ${activeUploadedFile.name}`}
+                        className="glass-control px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-on-surface-variant hover:text-error inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/70"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={isScanning}
+                      className="glass-control px-3 py-1.5 rounded-lg text-xs font-semibold text-on-surface hover:text-secondary inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-secondary" />
+                      <span>Upload Resume (.pdf)</span>
+                    </button>
+                    <span className="text-[11px] text-on-surface-variant truncate">
+                      {isDraggingFile
+                        ? "Drop PDF here to populate editor"
+                        : "Drag & drop .pdf or browse · Max 10 MB"}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {uploadError && (
+                <div
+                  role="alert"
+                  className="rounded-xl px-3.5 py-2.5 bg-error/10 border border-error/35 text-error text-xs flex items-start justify-between gap-2.5 animate-fade-blur"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span className="text-on-error-container leading-relaxed">{uploadError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setUploadError(null)}
+                    aria-label="Dismiss PDF upload error"
+                    className="text-error hover:text-on-error-container p-0.5 rounded cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/70"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div className="rounded-2xl bg-white/[0.03] border border-white/[0.11] p-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                 <textarea
@@ -364,13 +631,21 @@ export default function ResumeWorkspace({
                   id="resume-plain-text"
                   value={resumeText}
                   onChange={(e) => onChangeResumeText(e.target.value)}
-                  placeholder="Paste your plain-text resume experience, projects, and skills here..."
+                  placeholder="Upload a .pdf resume above or paste your plain-text experience, projects, and skills here..."
                   className="glass-input w-full min-h-[400px] sm:min-h-[440px] rounded-xl p-4 sm:p-5 placeholder:text-outline font-mono text-[12.5px] leading-[1.68] custom-scrollbar resize-y"
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-on-surface-variant">
-                <span>Use hyphen (-) or bullet lines so accomplishments are easy to compare.</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-on-surface-variant">
+                <span>
+                  {deterministicReport.wordCount > 0
+                    ? `Detected: ${
+                        deterministicReport.detectedSections.length > 0
+                          ? deterministicReport.detectedSections.join(" · ")
+                          : "No standard headers yet"
+                      } · ${deterministicReport.quantifiedBulletCount}/${deterministicReport.bulletCount} quantified bullets`
+                    : "Use hyphen (-) or bullet lines so accomplishments are easy to compare."}
+                </span>
                 {!canScan && (
                   <span className="text-error font-medium">
                     Resume text, role, and company required
@@ -378,26 +653,6 @@ export default function ResumeWorkspace({
                 )}
               </div>
             </div>
-
-            {/* Primary ATS Scan CTA */}
-            <button
-              type="button"
-              onClick={handleScan}
-              disabled={isScanning || !canScan}
-              className="magnetic-btn w-full py-3.5 rounded-xl font-label-md text-xs sm:text-sm text-on-primary font-semibold flex items-center justify-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/75"
-            >
-              {isScanning ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Analyzing Resume...</span>
-                </>
-              ) : (
-                <>
-                  <Radar className="w-4 h-4" />
-                  <span>Run ATS Scan</span>
-                </>
-              )}
-            </button>
           </div>
         </div>
 
@@ -410,6 +665,64 @@ export default function ResumeWorkspace({
             overflowAnchor: "none",
           }}
         >
+          {!isScanning && scanNotice && (
+            <div className="glass-active rounded-xl px-4 py-3 text-xs text-secondary flex items-center justify-between gap-3 animate-fade-blur border">
+              <div className="flex items-center gap-2 min-w-0">
+                <Info className="w-4 h-4 shrink-0" />
+                <span>{scanNotice}</span>
+              </div>
+              {onDismissNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissNotice}
+                  aria-label="Dismiss notice"
+                  className="text-secondary hover:text-on-surface p-1 rounded-lg cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {!isScanning && scanError && analysisResult && (
+            <div
+              role="alert"
+              className="rounded-xl p-4 bg-error/10 border border-error/35 backdrop-blur-md text-error text-xs flex items-start justify-between gap-3 animate-fade-blur"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold mb-0.5">
+                    {isQuotaError ? "AI Service Temporarily Unavailable" : "ATS Re-Scan Failed"}
+                  </div>
+                  <p className="text-on-error-container leading-relaxed">
+                    {scanError} Your latest verified ATS scan below remains preserved.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleScan}
+                  disabled={!canScan || isExtractingPdf}
+                  className="glass-control px-2.5 py-1.5 rounded-lg border-error/40 text-error text-[11px] font-semibold cursor-pointer"
+                >
+                  Retry
+                </button>
+                {onDismissError && (
+                  <button
+                    type="button"
+                    onClick={onDismissError}
+                    aria-label="Dismiss error"
+                    className="glass-control text-error hover:text-on-error-container p-1.5 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {isScanning ? (
             /* Restrained AI Processing State */
             <div className="glass-panel-primary ai-processing-panel rounded-2xl p-8 flex flex-col items-center justify-center text-center min-h-[540px]">
@@ -457,8 +770,8 @@ export default function ResumeWorkspace({
                 })}
               </div>
             </div>
-          ) : scanError ? (
-            /* Honest Real Backend Error State */
+          ) : scanError && !analysisResult ? (
+            /* Honest Real Backend Error State (only when no previous valid result exists) */
             <div
               role="alert"
               className="glass-panel-primary rounded-2xl p-7 sm:p-8 border-error/40 flex flex-col items-center justify-center text-center min-h-[540px] animate-fade-blur"
@@ -467,7 +780,7 @@ export default function ResumeWorkspace({
                 <AlertCircle className="w-6 h-6" />
               </div>
               <h3 className="font-headline-lg text-lg text-error font-semibold mb-2">
-                {isQuotaError ? "Gemini API Rate Limit or Quota Exceeded" : "ATS Scan Failed"}
+                {isQuotaError ? "AI Service Temporarily Unavailable" : "ATS Scan Failed"}
               </h3>
               <p className="text-sm text-on-error-container max-w-md leading-relaxed mb-2">
                 {scanError}
@@ -479,7 +792,7 @@ export default function ResumeWorkspace({
                 <button
                   type="button"
                   onClick={handleScan}
-                  disabled={!canScan}
+                  disabled={!canScan || isExtractingPdf}
                   className="glass-control px-5 py-2.5 rounded-xl border-error/40 bg-error/12 hover:bg-error/22 text-error text-xs font-semibold flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/70"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -641,6 +954,8 @@ export default function ResumeWorkspace({
                 <div className="flex flex-wrap gap-2">
                   {analysisResult.atsKeywords.map((kw) => {
                     const isSelected = selectedKeyword === kw;
+                    const isAddedToDraft =
+                      deterministicReport.keywordCoverage.matchedInText.includes(kw);
                     return (
                       <button
                         key={kw}
@@ -650,10 +965,17 @@ export default function ResumeWorkspace({
                         className={`px-3 py-1.5 rounded-xl border font-mono-sm text-xs transition-all duration-150 cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70 ${
                           isSelected
                             ? "glass-active text-secondary"
+                            : isAddedToDraft
+                            ? "bg-emerald-500/10 border-emerald-400/35 text-secondary"
                             : "glass-control text-on-surface hover:text-secondary"
                         }`}
                       >
-                        <span>+ {kw}</span>
+                        {isAddedToDraft ? (
+                          <Check className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <span>+</span>
+                        )}
+                        <span>{kw}</span>
                       </button>
                     );
                   })}
@@ -713,7 +1035,7 @@ export default function ResumeWorkspace({
                     <span>Recruiter Assessment &amp; Observations</span>
                   </h3>
                   <span className="font-mono-sm text-[11px] text-on-surface-variant">
-                    Gemini ATS Audit
+                    ATS Audit
                   </span>
                 </div>
                 <div className="glass-card rounded-xl p-4 sm:p-5 text-xs sm:text-sm text-on-surface leading-relaxed">
@@ -869,7 +1191,7 @@ export default function ResumeWorkspace({
               </section>
             </div>
           ) : (
-            /* Intentional Designed Empty State (Zero Fake Data) */
+            /* Intentional Contextual Empty State (No Duplicate Scan CTA) */
             <div className="glass-panel-primary rounded-2xl p-8 flex flex-col items-center justify-center text-center min-h-[540px]">
               <div className="w-12 h-12 rounded-2xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center mb-4 text-secondary">
                 <Radar className="w-6 h-6" />
@@ -877,18 +1199,11 @@ export default function ResumeWorkspace({
               <h3 className="font-headline-lg text-lg text-on-surface font-semibold mb-2 text-balance">
                 Your ATS baseline is ready to generate
               </h3>
-              <p className="text-xs sm:text-sm text-on-surface-variant max-w-md leading-relaxed mb-6">
-                Run an ATS scan to compare your resume against your current target ({targetSummary}).
+              <p className="text-xs sm:text-sm text-on-surface-variant max-w-md leading-relaxed">
+                {canScan
+                  ? `Use Run ATS Scan in the header above to benchmark your current resume against ${targetSummary}.`
+                  : "Upload a PDF or enter your resume text along with a target role and company, then use Run ATS Scan above."}
               </p>
-              <button
-                type="button"
-                onClick={handleScan}
-                disabled={isScanning || !canScan}
-                className="magnetic-btn px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold text-on-primary flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/75"
-              >
-                <Radar className="w-4 h-4" />
-                <span>Run ATS Scan</span>
-              </button>
             </div>
           )}
 

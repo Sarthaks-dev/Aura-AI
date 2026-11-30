@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpRight, Layers, Radar, Route, Sparkles, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import {
+  Activity,
+  ArrowRight,
+  CalendarX2,
+  Eye,
+  Layers,
+  Minus,
+  Plus,
+  Radar,
+  RotateCcw,
+  Route,
+  Sparkles,
+  X,
+} from "lucide-react";
 import {
   ActiveTab,
   CareerActivityEvent,
   ResumeAnalysisResult,
   RoadmapStep,
 } from "../../types";
-import { buildDayActivityGraph, ImpactGraphNode } from "./CareerAnalyticsTypes";
+import { buildContributionField } from "./CareerAnalyticsTypes";
 import CareerActivityGrid, { formatReadableDateKey } from "./CareerActivityGrid";
-import CareerTrajectoryCanvas from "./CareerTrajectoryCanvas";
+import CareerTrajectoryCanvas, { ZoomCommand } from "./CareerTrajectoryCanvas";
 import AnimatedMetricValue from "../ui/AnimatedMetricValue";
 import { useCursorSpotlight } from "../ui/useCursorSpotlight";
 
@@ -35,16 +49,17 @@ export default function CareerInsightsVisualizer({
   const [renderedDateKey, setRenderedDateKey] = useState<string | null>(null);
   const [panelPhase, setPanelPhase] = useState<PanelPhase>("closed");
 
-  const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [hoveredPayload, setHoveredPayload] = useState<{
-    node: ImpactGraphNode;
-    x: number;
-    y: number;
-  } | null>(null);
   const [webGLSupported, setWebGLSupported] = useState(true);
+  const [resetViewNonce, setResetViewNonce] = useState(0);
+  const [zoomCommand, setZoomCommand] = useState<ZoomCommand | null>(null);
+
+  // Strictly isolated development-only preview state
+  const [devPreviewEnabled, setDevPreviewEnabled] = useState(false);
+  const [previewEvents, setPreviewEvents] = useState<CareerActivityEvent[]>([]);
 
   const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const spotlight = useCursorSpotlight();
 
   const clearTimers = () => {
@@ -56,8 +71,28 @@ export default function CareerInsightsVisualizer({
     return () => clearTimers();
   }, []);
 
-  // Group events by dateKey for fast lookup & recent active day shortcuts
-  const eventsByDate = useMemo(() => {
+  // Load dev-only preview fixtures dynamically only in development when toggled on
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    if (!devPreviewEnabled) {
+      setPreviewEvents([]);
+      return;
+    }
+    let cancelled = false;
+    import("../../data/devPreviewCareerActivities").then((mod) => {
+      if (!cancelled) {
+        setPreviewEvents(mod.DEV_PREVIEW_CAREER_ACTIVITIES);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [devPreviewEnabled]);
+
+  const isDevPreviewActive = import.meta.env.DEV && devPreviewEnabled;
+
+  // Real active days strictly from genuine careerActivities (never preview fixtures)
+  const realEventsByDate = useMemo(() => {
     const map = new Map<string, CareerActivityEvent[]>();
     careerActivities.forEach((ev) => {
       const list = map.get(ev.dateKey) || [];
@@ -66,6 +101,19 @@ export default function CareerInsightsVisualizer({
     });
     return map;
   }, [careerActivities]);
+
+  // Calendar + 3D aggregate contribution source (dev preview strictly isolated)
+  const calendarActivities = isDevPreviewActive ? previewEvents : careerActivities;
+
+  const eventsByDate = useMemo(() => {
+    const map = new Map<string, CareerActivityEvent[]>();
+    calendarActivities.forEach((ev) => {
+      const list = map.get(ev.dateKey) || [];
+      list.push(ev);
+      map.set(ev.dateKey, list);
+    });
+    return map;
+  }, [calendarActivities]);
 
   const recentActiveDays = useMemo(() => {
     return Array.from(eventsByDate.entries())
@@ -78,57 +126,45 @@ export default function CareerInsightsVisualizer({
       }));
   }, [eventsByDate]);
 
-  const dayEvents = useMemo(() => {
-    if (!renderedDateKey) return [];
-    return eventsByDate.get(renderedDateKey) || [];
-  }, [eventsByDate, renderedDateKey]);
-
-  const activeContribution = useMemo(() => {
-    if (dayEvents.length === 0) return null;
-    return dayEvents.find((ev) => ev.id === focusedEventId) || dayEvents[0];
-  }, [dayEvents, focusedEventId]);
-
-  const dayGraph = useMemo(
-    () => buildDayActivityGraph(dayEvents, activeContribution?.id ?? null),
-    [dayEvents, activeContribution?.id]
+  // Aggregate 12-week x 7-day spatial contribution dataset
+  const contributionField = useMemo(
+    () => buildContributionField(calendarActivities, renderedDateKey),
+    [calendarActivities, renderedDateKey]
   );
 
-  const selectedNode = useMemo(
-    () =>
-      dayGraph.nodes.find((n) => n.id === selectedNodeId) ||
-      dayGraph.nodes.find((n) => n.id === activeContribution?.id) ||
-      dayGraph.nodes[0] ||
-      null,
-    [dayGraph, selectedNodeId, activeContribution?.id]
-  );
+  const selectedDay = contributionField.selectedDay;
+  const selectedDayCount = selectedDay?.count ?? 0;
+
+  const restorePreviousFocus = useCallback(() => {
+    const prev = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (prev && typeof prev.focus === "function") {
+      requestAnimationFrame(() => prev.focus());
+    }
+  }, []);
 
   const handleCloseDay = useCallback(() => {
     if (!renderedDateKey) return;
     clearTimers();
-    setHoveredPayload(null);
 
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced) {
       setPanelPhase("closed");
       setRenderedDateKey(null);
-      setSelectedDateKey(null);
-      setFocusedEventId(null);
-      setSelectedNodeId(null);
+      // Selected calendar day remains highlighted after closing
+      restorePreviousFocus();
       return;
     }
 
     setPanelPhase("closing");
-    const t1 = setTimeout(() => {
+    const t = setTimeout(() => {
       setPanelPhase("closed");
       setRenderedDateKey(null);
-      setFocusedEventId(null);
-      setSelectedNodeId(null);
-    }, 400);
-    const t2 = setTimeout(() => {
-      setSelectedDateKey(null);
-    }, 560);
-    timersRef.current.push(t1, t2);
-  }, [renderedDateKey]);
+      // Selected calendar day remains highlighted after closing
+      restorePreviousFocus();
+    }, 650);
+    timersRef.current.push(t);
+  }, [renderedDateKey, restorePreviousFocus]);
 
   const handleSelectDate = useCallback(
     (dateKey: string | null) => {
@@ -137,23 +173,17 @@ export default function CareerInsightsVisualizer({
         return;
       }
 
-      const targetEvents = eventsByDate.get(dateKey) || [];
-      if (targetEvents.length === 0) {
-        handleCloseDay();
-        return;
-      }
-
       clearTimers();
-      setHoveredPayload(null);
       setSelectedDateKey(dateKey);
-      setFocusedEventId(targetEvents[0].id);
-      setSelectedNodeId(targetEvents[0].id);
 
       if (renderedDateKey === dateKey && panelPhase === "open") {
         return;
       }
 
       const wasClosed = !renderedDateKey || panelPhase === "closed" || panelPhase === "closing";
+      if (wasClosed && document.activeElement instanceof HTMLElement) {
+        previousFocusRef.current = document.activeElement;
+      }
       setRenderedDateKey(dateKey);
 
       if (wasClosed) {
@@ -172,14 +202,37 @@ export default function CareerInsightsVisualizer({
         setPanelPhase("open");
       }
     },
-    [eventsByDate, handleCloseDay, panelPhase, renderedDateKey]
+    [handleCloseDay, panelPhase, renderedDateKey]
   );
 
-  // Escape smoothly closes the expanded day view
+  const handleClearSelection = useCallback(() => {
+    clearTimers();
+    setSelectedDateKey(null);
+    if (renderedDateKey) {
+      setPanelPhase("closed");
+      setRenderedDateKey(null);
+    }
+  }, [renderedDateKey]);
+
+  // Focus any active day column inside the 3D contribution skyline
+  const handleSelect3DDay = useCallback((dateKey: string) => {
+    setSelectedDateKey(dateKey);
+    setRenderedDateKey(dateKey);
+  }, []);
+
+  // Move keyboard focus to Close button when drill-down opens
+  useEffect(() => {
+    if (panelPhase === "open" && renderedDateKey) {
+      closeButtonRef.current?.focus();
+    }
+  }, [panelPhase, renderedDateKey]);
+
+  // Escape smoothly closes the drill-down overlay
   useEffect(() => {
     if (!renderedDateKey) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         handleCloseDay();
       }
     };
@@ -187,24 +240,16 @@ export default function CareerInsightsVisualizer({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [renderedDateKey, handleCloseDay]);
 
-  const handleSelect3DNode = useCallback(
-    (nodeId: string) => {
-      const clickedNode = dayGraph.nodes.find((n) => n.id === nodeId);
-      if (!clickedNode) return;
-      if (clickedNode.isContribution) {
-        setFocusedEventId(clickedNode.eventId);
-      }
-      setSelectedNodeId(nodeId);
-    },
-    [dayGraph.nodes]
-  );
-
-  const handleSelectContributionPill = (eventId: string) => {
-    setFocusedEventId(eventId);
-    setSelectedNodeId(eventId);
+  const handleToggleDevPreview = () => {
+    if (!import.meta.env.DEV) return;
+    clearTimers();
+    setPanelPhase("closed");
+    setRenderedDateKey(null);
+    setSelectedDateKey(null);
+    setDevPreviewEnabled((prev) => !prev);
   };
 
-  // Real summary KPIs
+  // Real summary KPIs (always strictly driven by genuine careerActivities)
   const totalMilestones = roadmap.reduce((acc, s) => acc + s.milestones.length, 0);
   const completedMilestoneCount = roadmap.reduce(
     (acc, s) => acc + s.milestones.filter((m) => !!completedMilestones[`${s.id}-${m}`]).length,
@@ -213,14 +258,14 @@ export default function CareerInsightsVisualizer({
   const roadmapPct =
     totalMilestones > 0 ? Math.round((completedMilestoneCount / totalMilestones) * 100) : 0;
 
-  const isExpandedVisible = Boolean(renderedDateKey && dayEvents.length > 0);
+  const isOverlayMounted = Boolean(renderedDateKey);
   const isOpenTransitioned = panelPhase === "open";
 
   return (
     <div className="flex flex-col gap-6">
       {/* 1. CAREER OVERVIEW (Cohesive 3-Cell Glass Intelligence Panel) */}
       <section aria-labelledby="insights-overview-heading">
-        <div className="flex items-center justify-between gap-3 mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div className="flex items-center gap-2 font-mono-sm text-[11px] uppercase tracking-widest text-secondary">
             <Layers className="w-3.5 h-3.5" />
             <h2 id="insights-overview-heading">Career Overview</h2>
@@ -231,106 +276,249 @@ export default function CareerInsightsVisualizer({
         </div>
 
         <div className="glass-panel-primary rounded-2xl grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.08] overflow-hidden">
-          <div className="glass-cell-interactive p-5 sm:p-6 flex items-center justify-between gap-4">
+          <div className="glass-cell-static p-5 sm:p-6 flex flex-col justify-between gap-2">
+            <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
+              <Activity className="w-3 h-3 text-secondary" />
+              <span>Career Actions Recorded</span>
+            </div>
             <div>
-              <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-                <Activity className="w-3 h-3 text-secondary" />
-                <span>Career Actions Recorded</span>
-              </div>
-              <div className="font-display-lg text-3xl font-bold text-on-surface mt-1.5 tracking-tight tabular-nums">
+              <div className="font-display-lg text-3xl font-bold text-on-surface tracking-tight tabular-nums">
                 <AnimatedMetricValue value={careerActivities.length} />
               </div>
-              <p className="text-xs text-on-surface-variant mt-1.5 tabular-nums">
-                Across {recentActiveDays.length} recent active{" "}
-                {recentActiveDays.length === 1 ? "day" : "days"}
+              <p className="text-xs text-on-surface-variant mt-2 tabular-nums">
+                {careerActivities.length === 0
+                  ? "No activity yet"
+                  : `Across ${realEventsByDate.size} active ${realEventsByDate.size === 1 ? "day" : "days"}`}
               </p>
             </div>
           </div>
 
-          <div className="glass-cell-interactive p-5 sm:p-6 flex items-center justify-between gap-4">
-            <div className="w-full">
-              <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-                <Radar className="w-3 h-3 text-secondary" />
-                <span>Latest ATS Match</span>
+          <div className="glass-cell-static p-5 sm:p-6 flex flex-col justify-between gap-2">
+            <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
+              <Radar className="w-3 h-3 text-secondary" />
+              <span>Latest ATS Match</span>
+            </div>
+            {hasScannedResume && analysisResult ? (
+              <div>
+                <div className="font-display-lg text-3xl font-bold text-secondary tracking-tight tabular-nums">
+                  <AnimatedMetricValue value={analysisResult.matchScore} suffix="%" />
+                </div>
+                <div className="w-full bg-white/[0.06] rounded-full h-1.5 mt-2.5 overflow-hidden">
+                  <div
+                    className="bg-secondary h-full rounded-full transition-all duration-500"
+                    style={{ width: `${analysisResult.matchScore}%` }}
+                  />
+                </div>
+                <p className="text-xs text-on-surface-variant mt-2 tabular-nums">
+                  Resume strength {analysisResult.strengthScore}%
+                </p>
               </div>
-              {hasScannedResume && analysisResult ? (
-                <>
-                  <div className="font-display-lg text-3xl font-bold text-secondary mt-1.5 tracking-tight tabular-nums">
-                    <AnimatedMetricValue value={analysisResult.matchScore} suffix="%" />
-                  </div>
-                  <p className="text-xs text-on-surface-variant mt-1.5 tabular-nums">
-                    Resume strength {analysisResult.strengthScore}%
-                  </p>
-                </>
-              ) : (
-                <>
-                  <div className="font-display-lg text-2xl font-semibold text-on-surface/85 mt-1.5 tracking-tight">
-                    Not analyzed yet
-                  </div>
-                  <p className="text-xs text-on-surface-variant mt-1.5">
+            ) : (
+              <div>
+                <div className="font-display-lg text-2xl font-semibold text-on-surface/85 tracking-tight">
+                  Not analyzed yet
+                </div>
+                <div className="flex items-center justify-between gap-2 mt-2">
+                  <p className="text-xs text-on-surface-variant">
                     Run an ATS scan in Resume to benchmark match
                   </p>
-                </>
-              )}
-            </div>
+                  {onNavigate && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(ActiveTab.RESUME)}
+                      className="text-xs font-semibold text-secondary hover:underline shrink-0 inline-flex items-center gap-1 cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                    >
+                      <span>Scan</span>
+                      <ArrowRight className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
-          <div className="glass-cell-interactive p-5 sm:p-6 flex items-center justify-between gap-4">
-            <div className="w-full">
-              <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
-                <Route className="w-3 h-3 text-indigo-400" />
-                <span>Roadmap Completion</span>
-              </div>
-              <div className="font-display-lg text-3xl font-bold text-indigo-300 mt-1.5 tracking-tight tabular-nums">
-                <AnimatedMetricValue value={roadmapPct} suffix="%" />
-              </div>
-              <p className="text-xs text-on-surface-variant mt-1.5 tabular-nums">
-                {completedMilestoneCount}/{totalMilestones} milestones completed
-              </p>
+          <div className="glass-cell-static p-5 sm:p-6 flex flex-col justify-between gap-2">
+            <div className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant flex items-center gap-1.5">
+              <Route className="w-3 h-3 text-indigo-400" />
+              <span>Roadmap Completion</span>
             </div>
+            {totalMilestones > 0 ? (
+              <div>
+                <div className="font-display-lg text-3xl font-bold text-indigo-300 tracking-tight tabular-nums">
+                  <AnimatedMetricValue value={roadmapPct} suffix="%" />
+                </div>
+                <div className="w-full bg-white/[0.06] rounded-full h-1.5 mt-2.5 overflow-hidden">
+                  <div
+                    className="bg-indigo-400 h-full rounded-full transition-all duration-500"
+                    style={{ width: `${roadmapPct}%` }}
+                  />
+                </div>
+                <p className="text-xs text-on-surface-variant mt-2 tabular-nums">
+                  {completedMilestoneCount}/{totalMilestones} milestones completed
+                </p>
+              </div>
+            ) : (
+              <div>
+                <div className="font-display-lg text-2xl font-semibold text-on-surface/85 tracking-tight">
+                  Not generated yet
+                </div>
+                <p className="text-xs text-on-surface-variant mt-2">
+                  Generate a personalized roadmap below to track milestones
+                </p>
+              </div>
+            )}
           </div>
         </div>
       </section>
 
-      {/* 2 & 3. COMPACT CONTRIBUTION GRID + SMOOTH SIDEWAYS 3D EXPANSION */}
-      <section aria-label="Career activity contribution calendar and daily 3D drill-down">
+      {/* 2. CAREER ACTIVITY CONTRIBUTION GRID + COLLAPSED LAUNCH BRIEF */}
+      <section aria-label="Career activity contribution calendar and 3D contribution visualization">
+        {import.meta.env.DEV && (
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2 text-xs">
+              {isDevPreviewActive && (
+                <span className="font-mono-sm text-[11px] uppercase tracking-wider text-amber-300 border border-amber-400/30 bg-amber-500/10 rounded-lg px-2.5 py-1">
+                  PREVIEW DATA — NOT REAL CAREER ACTIVITY
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleDevPreview}
+              className={`glass-control px-3 py-1.5 rounded-xl text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70 ${
+                isDevPreviewActive
+                  ? "text-amber-200 border-amber-400/35"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>{isDevPreviewActive ? "Exit Dev Preview" : "Preview Sample Data (Dev)"}</span>
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-col lg:flex-row lg:items-start gap-5 relative">
           {/* Left: Compact GitHub-style Career Activity Grid */}
           <CareerActivityGrid
-            activities={careerActivities}
+            activities={calendarActivities}
             selectedDateKey={selectedDateKey}
+            isDrilldownOpen={isOverlayMounted && panelPhase !== "closing"}
             onSelectDate={handleSelectDate}
+            onClearSelection={handleClearSelection}
           />
 
-          {/* Right: Sideways 3D Daily Contribution Expansion OR Intentional Prompt */}
-          <div className="flex-1 min-w-0 relative">
-            {isExpandedVisible ? (
-              <div
-                id="insights-activity-drilldown"
-                {...spotlight}
-                className={`glass-panel-primary glass-spotlight rounded-2xl p-4 sm:p-5 flex flex-col gap-4 origin-left transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                  isOpenTransitioned
-                    ? "opacity-100 translate-x-0 translate-y-0 scale-100"
-                    : "opacity-0 lg:-translate-x-5 translate-y-2 lg:translate-y-0 scale-[0.97]"
-                }`}
-              >
-                {/* Header: Selected Day + Contribution Count + Close */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3.5 relative z-10">
-                  <div>
-                    <div className="flex items-center gap-2 font-mono-sm text-[10px] uppercase tracking-widest text-secondary">
-                      <span>{formatReadableDateKey(renderedDateKey!)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">
-                        {dayEvents.length}{" "}
-                        {dayEvents.length === 1 ? "contribution" : "contributions"}
-                      </span>
-                    </div>
-                    <h3 className="font-headline-lg text-base sm:text-lg font-semibold text-on-surface mt-0.5">
-                      Daily Career Contributions
-                    </h3>
-                  </div>
+          {/* Right: Calm Summary Brief when drill-down is closed */}
+          <div
+            {...spotlight}
+            className="flex-1 min-w-0 glass-panel-primary glass-spotlight rounded-2xl p-5 sm:p-6 min-h-[246px] flex flex-col justify-between"
+          >
+            <div className="flex items-start justify-between gap-4 relative z-10">
+              <div>
+                <div className="flex items-center gap-2 font-mono-sm text-[10px] uppercase tracking-widest text-secondary">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>3D Contribution Visualization</span>
+                </div>
+                <h3 className="font-headline-lg text-base font-semibold text-on-surface mt-1.5">
+                  Explore Career Contribution Pattern
+                </h3>
+                <p className="text-sm text-on-surface-variant mt-1.5 max-w-lg leading-relaxed">
+                  {calendarActivities.length > 0
+                    ? "Select any active day on the contribution calendar or pick a recent day below to open the 3D contribution visualization."
+                    : "No activity yet — Complete a resume scan, generate a roadmap, check off a milestone, or ask Copilot to populate your calendar."}
+                </p>
+              </div>
+            </div>
 
+            {recentActiveDays.length > 0 && (
+              <div className="flex flex-col gap-2.5 pt-4 border-t border-white/[0.08] relative z-10 mt-4">
+                <span className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant">
+                  Recent active days
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {recentActiveDays.map((day) => (
+                    <button
+                      key={day.dateKey}
+                      type="button"
+                      onClick={() => handleSelectDate(day.dateKey)}
+                      className="glass-control px-3.5 py-2 rounded-xl text-xs text-on-surface hover:text-secondary flex items-center gap-2 cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                    >
+                      <span className="font-medium tabular-nums">{day.label}</span>
+                      <span className="font-mono-sm text-[10px] text-secondary tabular-nums">
+                        {day.count} {day.count === 1 ? "contribution" : "contributions"}
+                      </span>
+                      <ArrowRight className="w-3 h-3 text-on-surface-variant group-hover:text-secondary group-hover:translate-x-0.5 transition-all" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 3. OVERLAPPING SIDEWAYS 3D CONTRIBUTION VISUALIZATION OVERLAY */}
+      {isOverlayMounted &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex justify-end items-center p-2.5 sm:p-4 lg:p-6"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="drilldown-dialog-title"
+          >
+            {/* Smooth non-blurring scrim keeping underlying Career Activity visible */}
+            <div
+              aria-hidden="true"
+              onClick={handleCloseDay}
+              className={`absolute inset-0 bg-black/52 transition-opacity duration-[620ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                isOpenTransitioned ? "opacity-100" : "opacity-0"
+              }`}
+            />
+
+            {/* Gliding Elevated 3D Analytics Panel (no backdrop-filter over WebGL canvas) */}
+            <div
+              id="insights-activity-drilldown"
+              className={`relative z-10 w-full md:w-[min(940px,calc(100vw-130px))] lg:w-[min(1060px,calc(100vw-240px))] xl:w-[min(1140px,calc(100vw-300px))] max-h-[calc(100vh-1.25rem)] sm:max-h-[calc(100vh-2rem)] rounded-2xl bg-[#090c11]/[0.97] border border-white/[0.11] flex flex-col overflow-hidden transition-[transform,opacity,box-shadow] duration-[620ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform ${
+                isOpenTransitioned
+                  ? "opacity-100 translate-x-0 shadow-[0_32px_96px_-16px_rgba(0,0,0,0.92)]"
+                  : "opacity-0 translate-x-10 shadow-none"
+              }`}
+            >
+              {/* Concise Panel Header */}
+              <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-white/[0.09] shrink-0">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono-sm text-[10px] uppercase tracking-widest text-secondary">
+                    <span>{formatReadableDateKey(renderedDateKey!)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      {selectedDayCount === 0
+                        ? "NO RECORDED ACTIVITY"
+                        : `${selectedDayCount} ${
+                            selectedDayCount === 1 ? "CONTRIBUTION" : "CONTRIBUTIONS"
+                          }`}
+                    </span>
+                    {isDevPreviewActive && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-amber-300">
+                          PREVIEW DATA — NOT REAL CAREER ACTIVITY
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <h3
+                    id="drilldown-dialog-title"
+                    className="font-headline-lg text-base sm:text-lg font-semibold text-on-surface mt-0.5"
+                  >
+                    Daily Career Contributions
+                  </h3>
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <span className="hidden sm:inline font-mono-sm text-[10px] text-on-surface-variant uppercase tracking-wider">
+                    Esc
+                  </span>
                   <button
+                    ref={closeButtonRef}
                     type="button"
                     onClick={handleCloseDay}
                     aria-label="Close daily activity visualization"
@@ -340,246 +528,150 @@ export default function CareerInsightsVisualizer({
                     <span>Close</span>
                   </button>
                 </div>
+              </header>
 
-                {/* Day Contributions Switcher */}
-                <div className="flex flex-wrap items-center gap-2 relative z-10">
-                  {dayEvents.map((ev) => {
-                    const isActive = activeContribution?.id === ev.id;
-                    return (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        onClick={() => handleSelectContributionPill(ev.id)}
-                        aria-pressed={isActive}
-                        className={`px-3 py-1.5 rounded-xl border text-xs font-medium transition-all duration-150 cursor-pointer flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70 ${
-                          isActive
-                            ? "glass-active text-on-surface"
-                            : "glass-control text-on-surface-variant hover:text-on-surface"
-                        }`}
-                      >
-                        <span className="truncate max-w-[200px]">{ev.title}</span>
-                        <span className="font-mono-sm text-[10px] opacity-80 tabular-nums">
-                          {ev.timestamp}
-                        </span>
-                      </button>
-                    );
-                  })}
+              {/* Body: Empty Day vs Full Aggregate 3D Contribution Skyline */}
+              {selectedDayCount === 0 ? (
+                <div className="p-8 sm:p-12 flex flex-col items-center justify-center text-center gap-3 min-h-[280px]">
+                  <div className="w-11 h-11 rounded-xl border border-white/[0.1] bg-white/[0.03] flex items-center justify-center text-on-surface-variant">
+                    <CalendarX2 className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-medium text-on-surface">
+                    No career activity recorded for this day.
+                  </p>
+                  <p className="text-xs text-on-surface-variant max-w-sm">
+                    Actions appear here automatically when you analyze a resume, generate a
+                    roadmap, complete a milestone, or consult Career Copilot.
+                  </p>
                 </div>
-
-                {/* 3D Activity Field + Compact Glass Detail Panel */}
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch relative z-10">
-                  {/* 3D Scene (Desktop/Tablet) + Clean Mobile Node Selector */}
-                  <div className="xl:col-span-7 glass-card rounded-xl p-3 flex flex-col justify-between gap-3">
+              ) : (
+                <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 sm:p-6 flex flex-col gap-3.5">
+                  {/* Large Aggregate 3D Contribution Visualization */}
+                  <div className="rounded-xl border border-white/[0.08] bg-[#080b10] p-3 sm:p-4 flex flex-col gap-3">
                     {webGLSupported ? (
-                      <div className="hidden md:block relative rounded-lg bg-[#090c10]/70 border border-white/[0.07] overflow-hidden">
+                      <div className="relative h-[360px] sm:h-[440px] lg:h-[490px] rounded-lg bg-[#070a0f] border border-white/[0.06] overflow-hidden">
                         <CareerTrajectoryCanvas
-                          graph={dayGraph}
-                          selectedNodeId={selectedNode?.id ?? null}
-                          onHoverNode={setHoveredPayload}
-                          onSelectNode={handleSelect3DNode}
+                          field={contributionField}
+                          selectedDateKey={renderedDateKey}
+                          onSelectDateKey={handleSelect3DDay}
                           onWebGLUnsupported={() => setWebGLSupported(false)}
+                          resetViewNonce={resetViewNonce}
+                          zoomCommand={zoomCommand}
                         />
-
-                        {hoveredPayload && (
-                          <div
-                            role="tooltip"
-                            className="pointer-events-none absolute z-30 glass-tooltip rounded-xl px-3 py-2 max-w-[220px]"
-                            style={{
-                              left: `${Math.min(hoveredPayload.x + 12, 340)}px`,
-                              top: `${Math.max(hoveredPayload.y - 14, 10)}px`,
-                            }}
-                          >
-                            <div className="font-mono-sm text-[10px] uppercase tracking-wider text-secondary">
-                              {hoveredPayload.node.categoryLabel}
-                            </div>
-                            <div className="text-xs font-semibold text-on-surface mt-0.5">
-                              {hoveredPayload.node.label}
-                            </div>
-                            <div className="text-[11px] text-on-surface-variant mt-0.5 leading-snug">
-                              {hoveredPayload.node.summary}
-                            </div>
-                          </div>
-                        )}
                       </div>
-                    ) : null}
+                    ) : (
+                      <div className="rounded-lg border border-white/[0.08] bg-[#090d14] px-4 py-8 text-center text-xs text-on-surface-variant">
+                        Interactive 3D view is unavailable in this browser context. Summary details
+                        for the selected contribution period are shown below.
+                      </div>
+                    )}
 
-                    {/* Compact Interactive Element Selector */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {dayGraph.nodes.map((node) => {
-                        const isSel = selectedNode?.id === node.id;
-                        return (
-                          <button
-                            key={node.id}
-                            type="button"
-                            onClick={() => handleSelect3DNode(node.id)}
-                            aria-pressed={isSel}
-                            className={`px-2.5 py-1 rounded-lg border text-[11px] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70 ${
-                              isSel
-                                ? "glass-active text-on-surface font-medium"
-                                : "glass-control text-on-surface-variant hover:text-on-surface"
-                            }`}
-                          >
-                            {node.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Compact Glass Detail Panel */}
-                  {selectedNode && (
-                    <aside
-                      aria-label="Selected contribution detail"
-                      className="xl:col-span-5 glass-card rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-3.5"
-                    >
-                      <div className="flex flex-col gap-3">
-                        <div className="border-b border-white/[0.08] pb-3">
-                          <div className="font-mono-sm text-[10px] uppercase tracking-wider text-secondary">
-                            {selectedNode.detail.headerKicker}
-                          </div>
-                          <h4 className="font-headline-lg text-base font-semibold text-on-surface mt-0.5">
-                            {selectedNode.label}
-                          </h4>
-                          <div className="font-mono-sm text-[10px] text-on-surface-variant mt-1 tabular-nums">
-                            {selectedNode.detail.statusLine}
-                          </div>
+                    {/* Interactive Camera Controls + Intensity Scale */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-0.5">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-mono-sm text-[10px] text-on-surface-variant">
+                          Drag to orbit · Scroll to zoom · Right-drag to pan · Click bar to focus
+                        </span>
+                        <div className="hidden sm:flex items-center gap-1 font-mono-sm text-[10px] text-on-surface-variant">
+                          <span className="mr-0.5">Less</span>
+                          <span className="w-2.5 h-2.5 rounded-[2px] bg-[#131924] border border-white/10" />
+                          <span className="w-2.5 h-2.5 rounded-[2px] bg-[#2c3750]" />
+                          <span className="w-2.5 h-2.5 rounded-[2px] bg-[#1a5b58]" />
+                          <span className="w-2.5 h-2.5 rounded-[2px] bg-[#187d62]" />
+                          <span className="w-2.5 h-2.5 rounded-[2px] bg-[#259976]" />
+                          <span className="ml-0.5">More</span>
                         </div>
-
-                        <p className="text-xs text-on-surface leading-relaxed">
-                          {selectedNode.detail.headline}
-                        </p>
-
-                        <dl className="flex flex-col gap-2 text-xs border-t border-white/[0.07] pt-3">
-                          {selectedNode.detail.metricLine && (
-                            <div className="flex items-start justify-between gap-2">
-                              <dt className="text-on-surface-variant shrink-0">Metrics</dt>
-                              <dd className="text-secondary font-mono-sm text-right tabular-nums">
-                                {selectedNode.detail.metricLine}
-                              </dd>
-                            </div>
-                          )}
-                          {selectedNode.detail.skillImpact && (
-                            <div className="flex items-start justify-between gap-2">
-                              <dt className="text-on-surface-variant shrink-0">Skill Impact</dt>
-                              <dd className="text-on-surface text-right">
-                                {selectedNode.detail.skillImpact}
-                              </dd>
-                            </div>
-                          )}
-                          {selectedNode.detail.roadmapImpact && (
-                            <div className="flex items-start justify-between gap-2">
-                              <dt className="text-on-surface-variant shrink-0">Roadmap</dt>
-                              <dd className="text-on-surface text-right">
-                                {selectedNode.detail.roadmapImpact}
-                              </dd>
-                            </div>
-                          )}
-                          {selectedNode.detail.evidenceLine && (
-                            <div className="flex items-start justify-between gap-2">
-                              <dt className="text-on-surface-variant shrink-0">Evidence</dt>
-                              <dd className="text-on-surface text-right">
-                                {selectedNode.detail.evidenceLine}
-                              </dd>
-                            </div>
-                          )}
-                        </dl>
-
-                        {selectedNode.detail.careerImpact && (
-                          <div className="rounded-xl bg-emerald-500/[0.1] border border-emerald-400/25 px-3.5 py-2.5">
-                            <div className="font-mono-sm text-[10px] uppercase tracking-wider text-secondary">
-                              Career Impact
-                            </div>
-                            <p className="text-xs text-on-surface mt-0.5 leading-snug">
-                              {selectedNode.detail.careerImpact}
-                            </p>
-                          </div>
-                        )}
                       </div>
 
-                      <div className="flex flex-col gap-2">
-                        {!selectedNode.isContribution && activeContribution && (
-                          <button
-                            type="button"
-                            onClick={() => handleSelectContributionPill(activeContribution.id)}
-                            className="text-[11px] text-secondary hover:underline self-start cursor-pointer"
-                          >
-                            ← Back to {activeContribution.title}
-                          </button>
-                        )}
-
-                        {selectedNode.detail.nextActionLabel &&
-                          onNavigate &&
-                          selectedNode.detail.targetTab && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onNavigate(selectedNode.detail.targetTab!, {
-                                  insightsSection: selectedNode.detail.insightsSection,
-                                })
-                              }
-                              className="glass-control w-full py-2.5 px-3.5 rounded-xl text-xs font-semibold text-secondary hover:text-on-surface flex items-center justify-between gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
-                            >
-                              <span className="truncate">
-                                Next: {selectedNode.detail.nextActionLabel}
-                              </span>
-                              <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                            </button>
-                          )}
-                      </div>
-                    </aside>
-                  )}
-                </div>
-              </div>
-            ) : (
-              /* Deliberate Collapsed Glass Brief on Desktop until a day is clicked */
-              <div
-                {...spotlight}
-                className="hidden lg:flex glass-panel-primary glass-spotlight rounded-2xl p-6 min-h-[246px] flex-col justify-between"
-              >
-                <div className="flex items-start justify-between gap-4 relative z-10">
-                  <div>
-                    <div className="flex items-center gap-2 font-mono-sm text-[10px] uppercase tracking-widest text-secondary">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Daily 3D Activity View</span>
-                    </div>
-                    <h3 className="font-headline-lg text-base font-semibold text-on-surface mt-1.5">
-                      Inspect Daily Career Contributions
-                    </h3>
-                    <p className="text-sm text-on-surface-variant mt-1.5 max-w-lg leading-relaxed">
-                      {careerActivities.length > 0
-                        ? "Select any highlighted date on the contribution calendar or choose a recent active day below to expand its events in 3D."
-                        : "Complete a resume scan, roadmap milestone, or Copilot session to start populating your calendar."}
-                    </p>
-                  </div>
-                </div>
-
-                {recentActiveDays.length > 0 && (
-                  <div className="flex flex-col gap-2.5 pt-4 border-t border-white/[0.08] relative z-10">
-                    <span className="font-mono-sm text-[10px] uppercase tracking-wider text-on-surface-variant">
-                      Recent active days
-                    </span>
-                    <div className="flex flex-wrap gap-2">
-                      {recentActiveDays.map((day) => (
+                      <div className="flex items-center gap-1.5">
                         <button
-                          key={day.dateKey}
                           type="button"
-                          onClick={() => handleSelectDate(day.dateKey)}
-                          className="glass-control px-3.5 py-2 rounded-xl text-xs text-on-surface hover:text-secondary flex items-center gap-2 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                          onClick={() =>
+                            setZoomCommand((prev) => ({
+                              id: (prev?.id ?? 0) + 1,
+                              delta: -1,
+                            }))
+                          }
+                          aria-label="Zoom in 3D visualization"
+                          className="glass-control p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
                         >
-                          <span className="font-medium tabular-nums">{day.label}</span>
-                          <span className="font-mono-sm text-[10px] text-secondary tabular-nums">
-                            {day.count} {day.count === 1 ? "action" : "actions"}
-                          </span>
+                          <Plus className="w-3.5 h-3.5" />
                         </button>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomCommand((prev) => ({
+                              id: (prev?.id ?? 0) + 1,
+                              delta: 1,
+                            }))
+                          }
+                          aria-label="Zoom out 3D visualization"
+                          className="glass-control p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                        >
+                          <Minus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setResetViewNonce((n) => n + 1)}
+                          aria-label="Reset 3D camera view"
+                          className="glass-control px-2.5 py-1 rounded-lg text-[11px] font-medium text-on-surface-variant hover:text-on-surface inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/70"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset View</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </section>
+
+                  {/* Compact Contextual Summary Footer (Non-intrusive, strictly real aggregated data) */}
+                  <div className="rounded-xl border border-white/[0.08] bg-[#0d1118]/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                      <span className="font-mono-sm text-[11px] font-semibold text-secondary tabular-nums">
+                        {selectedDay?.dateLabel}
+                      </span>
+                      <span aria-hidden="true" className="text-on-surface-variant">
+                        ·
+                      </span>
+                      <span className="text-on-surface font-medium tabular-nums">
+                        {selectedDayCount}{" "}
+                        {selectedDayCount === 1 ? "contribution" : "contributions"}
+                      </span>
+                      {selectedDay?.typeSummary && (
+                        <>
+                          <span aria-hidden="true" className="text-on-surface-variant">
+                            ·
+                          </span>
+                          <span className="text-on-surface-variant truncate">
+                            {selectedDay.typeSummary}
+                          </span>
+                        </>
+                      )}
+                      {selectedDay?.skillsSummary && (
+                        <>
+                          <span aria-hidden="true" className="text-on-surface-variant">
+                            ·
+                          </span>
+                          <span className="text-on-surface-variant/85 truncate">
+                            Skills: {selectedDay.skillsSummary}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="font-mono-sm text-[11px] text-on-surface-variant tabular-nums shrink-0">
+                      12-week window: {contributionField.totalContributions}{" "}
+                      {contributionField.totalContributions === 1 ? "action" : "actions"} ·{" "}
+                      {contributionField.activeDaysCount}{" "}
+                      {contributionField.activeDaysCount === 1 ? "active day" : "active days"} ·
+                      Peak {contributionField.peakDayCount}/day
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

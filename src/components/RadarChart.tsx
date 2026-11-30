@@ -17,6 +17,19 @@ export default function RadarChart({ skills }: RadarChartProps) {
   const radius = center - 40;
   const totalAxes = skills.length;
 
+  if (totalAxes < 3) {
+    return (
+      <div
+        className="glass-card rounded-2xl p-5 flex items-center justify-center text-center min-h-[200px]"
+        id="radar-chart-container"
+      >
+        <p className="text-xs text-on-surface-variant max-w-xs leading-relaxed">
+          No verified skill evidence yet. Run an ATS scan or generate a roadmap to map at least 3 skill axes.
+        </p>
+      </div>
+    );
+  }
+
   const getCoordinates = (value: number, angleIndex: number) => {
     const r = (value / 100) * radius;
     const angle = (angleIndex * (2 * Math.PI)) / totalAxes - Math.PI / 2;
@@ -114,7 +127,7 @@ export default function RadarChart({ skills }: RadarChartProps) {
                 onMouseLeave={() => setHoveredIndex(null)}
                 onClick={() => setSelectedIndex(selectedIndex === index ? null : index)}
               >
-                {skill.name.split(" ")[0]}
+                {skill.name.length > 14 ? `${skill.name.slice(0, 12)}…` : skill.name}
               </text>
             </g>
           );
@@ -194,34 +207,49 @@ export default function RadarChart({ skills }: RadarChartProps) {
       {/* Contextual Glass Inspector Box */}
       <div className="mt-4 glass-panel rounded-xl px-4 py-2.5 w-full max-w-[300px] min-h-[58px] flex flex-col justify-center">
         {activeIndex !== null && skills[activeIndex] ? (
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="font-mono-sm text-xs text-secondary font-semibold truncate">
-                {skills[activeIndex].name}
+          (() => {
+            const activeSkill = skills[activeIndex];
+            const delta = activeSkill.userScore - activeSkill.marketDemand;
+            return (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-mono-sm text-xs text-secondary font-semibold truncate">
+                    {activeSkill.name}
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-mono-sm mt-1 tabular-nums">
+                    <span className="text-on-surface-variant">
+                      Est. <strong className="text-secondary">{activeSkill.userScore}%</strong>
+                    </span>
+                    <span className="text-on-surface-variant">
+                      Market <strong className="text-indigo-300">{activeSkill.marketDemand}%</strong>
+                    </span>
+                    <span
+                      className={
+                        delta < 0
+                          ? "text-error font-medium"
+                          : "text-secondary font-medium"
+                      }
+                    >
+                      {delta > 0 ? `+${delta}%` : `${delta}%`}
+                    </span>
+                  </div>
+                </div>
+                {selectedIndex !== null && hoveredIndex === null && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIndex(null)}
+                    aria-label="Clear selected skill"
+                    className="glass-control w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface cursor-pointer flex-shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
-              <div className="flex items-center gap-3 text-[11px] font-mono-sm mt-1 tabular-nums">
-                <span className="text-on-surface-variant">
-                  You <strong className="text-secondary">{skills[activeIndex].userScore}%</strong>
-                </span>
-                <span className="text-on-surface-variant">
-                  Market <strong className="text-indigo-300">{skills[activeIndex].marketDemand}%</strong>
-                </span>
-              </div>
-            </div>
-            {selectedIndex !== null && hoveredIndex === null && (
-              <button
-                type="button"
-                onClick={() => setSelectedIndex(null)}
-                aria-label="Clear selected skill"
-                className="glass-control w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface cursor-pointer flex-shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
+            );
+          })()
         ) : (
           <div className="text-on-surface-variant text-[11px] text-center">
-            Hover or select any radar node to inspect gaps
+            Hover, click, or tab to any radar node to inspect gaps
           </div>
         )}
       </div>

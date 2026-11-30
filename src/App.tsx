@@ -1,20 +1,22 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   ActiveTab,
   CareerActivityEvent,
+  CareerTargetProfile,
+  CopilotModelOption,
+  CopilotModelSelection,
   AppMode,
+  GeminiModelId,
   Message,
+  MessageModelMeta,
+  ModelsStatusResponse,
   ChatThread,
   ResumeAnalysisResult,
-  SkillGap,
+  RoadmapMetadata,
+  RoadmapInsufficientEvidence,
   RoadmapStep,
   ScanSnapshot,
 } from "./types";
-import {
-  DEFAULT_SKILL_GAPS,
-  DEFAULT_RESUME_TEXT,
-  DEFAULT_ROADMAP,
-} from "./data";
 import ShaderBackground from "./components/ShaderBackground";
 import ThreeBackground from "./components/ThreeBackground";
 import WorkspaceShell from "./components/WorkspaceShell";
@@ -23,97 +25,166 @@ import ResumeWorkspace, { RESUME_SCAN_STEPS } from "./components/ResumeWorkspace
 import InsightsWorkspace from "./components/InsightsWorkspace";
 import CopilotWorkspace from "./components/CopilotWorkspace";
 import { toLocalDateKey } from "./components/visualization/CareerActivityGrid";
-import { TEMPORARY_DEMO_CAREER_ACTIVITIES } from "./data/temporaryDemoCareerActivities";
+import { deriveSkillEvidenceFromWorkspace } from "./utils/resumeMetrics";
+
+interface CachedRoadmapPayload {
+  targetRole: string;
+  targetCompany?: string;
+  targetLevel: string;
+  overallReadiness: string;
+  completedWorkSummary?: string;
+  competencyAreas: RoadmapMetadata["competencyAreas"];
+  phases: RoadmapStep[];
+  generatedAt: string;
+}
+
+const CLIENT_REQUEST_TIMEOUT_MS = 35000;
+const RECENT_TARGETS_STORAGE_KEY = "aura_recent_career_targets_v1";
+
+function loadRecentTargets(): CareerTargetProfile[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_TARGETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is CareerTargetProfile =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.id === "string" &&
+          typeof item.targetRole === "string" &&
+          item.targetRole.trim().length > 0 &&
+          typeof item.targetCompany === "string" &&
+          item.targetCompany.trim().length > 0 &&
+          typeof item.savedAt === "string"
+      )
+      .slice(0, 6);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  payload: unknown,
+  timeoutMs = CLIENT_REQUEST_TIMEOUT_MS
+): Promise<{ ok: boolean; status: number; data: any }> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    const isJsonResponse =
+      contentType.includes("application/json") || contentType.includes("+json");
+
+    if (!isJsonResponse) {
+      return {
+        ok: false,
+        status: response.status,
+        data: response.ok
+          ? { error: "AI service is temporarily unavailable. Please try again shortly." }
+          : null,
+      };
+    }
+
+    const data = await response.json().catch(() => null);
+    return { ok: response.ok, status: response.status, data };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("The AI request took too long to complete. Please try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
 
 export default function App() {
   const [appMode, setAppMode] = useState<AppMode>("landing");
   const [activeTab, setActiveTab] = useState<ActiveTab>(ActiveTab.EXPLORE);
 
-  const [resumeStrength, setResumeStrength] = useState(86);
+  const [resumeStrength, setResumeStrength] = useState(0);
   const [missingSkills, setMissingSkills] = useState<
     { name: string; priority: "High" | "Med" | "Low" }[]
-  >([
-    { name: "GraphQL", priority: "High" },
-    { name: "System Design", priority: "Med" },
-    { name: "AWS", priority: "Low" },
-  ]);
+  >([]);
 
-  // Lifted ResumeWorkspace state (preserved across tab switches)
-  const [resumeText, setResumeText] = useState(DEFAULT_RESUME_TEXT);
-  const [targetRole, setTargetRole] = useState("Senior React Architect");
-  const [targetCompany, setTargetCompany] = useState("Stripe");
+  // Lifted ResumeWorkspace state (preserved across tab switches; starts honestly empty)
+  const [resumeText, setResumeText] = useState("");
+  const [targetRole, setTargetRole] = useState("");
+  const [targetCompany, setTargetCompany] = useState("");
   const [experienceLevel, setExperienceLevel] = useState("");
+  const [recentTargets, setRecentTargets] = useState<CareerTargetProfile[]>(() =>
+    loadRecentTargets()
+  );
   const [isScanning, setIsScanning] = useState(false);
   const [scanStep, setScanStep] = useState(0);
   const [analysisResult, setAnalysisResult] = useState<ResumeAnalysisResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [hasScannedResume, setHasScannedResume] = useState(false);
+  const [uploadedResumeFile, setUploadedResumeFile] = useState<{
+    name: string;
+    pageCount: number;
+    sizeBytes: number;
+  } | null>(null);
 
   // Lifted InsightsWorkspace state (preserved across tab switches)
-  const [skills] = useState<SkillGap[]>(DEFAULT_SKILL_GAPS);
-  const [roadmap, setRoadmap] = useState<RoadmapStep[]>(DEFAULT_ROADMAP);
+  const [roadmap, setRoadmap] = useState<RoadmapStep[]>([]);
+  const [roadmapMetadata, setRoadmapMetadata] = useState<RoadmapMetadata | null>(null);
+  const [roadmapInsufficientEvidence, setRoadmapInsufficientEvidence] =
+    useState<RoadmapInsufficientEvidence | null>(null);
   const [completedMilestones, setCompletedMilestones] = useState<Record<string, boolean>>({});
-  const [currentRoleInput, setCurrentRoleInput] = useState("React Developer");
-  const [targetRoleInput, setTargetRoleInput] = useState("Staff Graphics Engineer");
+  const [completedMilestoneHistory, setCompletedMilestoneHistory] = useState<string[]>([]);
+  const [currentRoleInput, setCurrentRoleInput] = useState("");
+  const [targetRoleInput, setTargetRoleInput] = useState("");
   const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState(false);
   const [unlockedMessage, setUnlockedMessage] = useState<string | null>(null);
   const [roadmapError, setRoadmapError] = useState<string | null>(null);
   const [hasGeneratedRoadmap, setHasGeneratedRoadmap] = useState(false);
 
-  // Real live session career activity events & ATS scan history
+  // Derive Skill Intelligence strictly from real ATS scan or Roadmap competency evidence
+  const skills = useMemo(
+    () =>
+      deriveSkillEvidenceFromWorkspace({
+        hasScannedResume,
+        analysisResult,
+        competencyAreas: roadmapMetadata?.competencyAreas,
+        resumeText,
+      }),
+    [hasScannedResume, analysisResult, roadmapMetadata, resumeText]
+  );
+
+  // Real live session career activity events & ATS scan history (zero pre-seeded demo data)
   const [careerActivities, setCareerActivities] = useState<CareerActivityEvent[]>([]);
   const [scanHistory, setScanHistory] = useState<ScanSnapshot[]>([]);
 
-  // Combine real session activity with isolated temporary prototype data (easy to remove when persistence is added)
-  const combinedCareerActivities: CareerActivityEvent[] = [
-    ...careerActivities,
-    ...TEMPORARY_DEMO_CAREER_ACTIVITIES,
-  ];
-
-  // Initial historical chat threads
-  const [threads, setThreads] = useState<ChatThread[]>([
+  // Initial clean Copilot thread (zero fabricated history or claims)
+  const [threads, setThreads] = useState<ChatThread[]>(() => [
     {
-      id: "thread-stripe",
-      title: "Stripe Resume Optimization",
-      created: "2026-06-26",
-      messages: [
-        {
-          id: "m1",
-          sender: "assistant",
-          text: "Welcome back to the Intelligence Hub. I've analyzed your latest resume update against the top 50 tech companies. How would you like to proceed today?",
-          timestamp: "10:00 AM",
-        },
-      ],
-    },
-    {
-      id: "thread-gap",
-      title: "Q3 Skill Gap Analysis",
-      created: "2026-06-25",
-      messages: [
-        {
-          id: "m2",
-          sender: "assistant",
-          text: "Let's perform a comprehensive gap mitigation query. Based on your current profile, WebGL, GraphQL subgraphs, and Systems Design present high priorities. Let me know what you want to study first.",
-          timestamp: "02:30 PM",
-        },
-      ],
-    },
-    {
-      id: "thread-interview",
-      title: "Mock Interview: Vercel",
-      created: "2026-06-24",
-      messages: [
-        {
-          id: "m3",
-          sender: "assistant",
-          text: "Vercel Frontend Mock interview ready. Let's practice with optimization pipelines. Question: Describe how you would implement streaming server-rendering using React Suspense.",
-          timestamp: "11:15 AM",
-        },
-      ],
+      id: "thread-main",
+      title: "Career Strategy Session",
+      created: new Date().toISOString().split("T")[0],
+      messages: [],
     },
   ]);
 
-  const [activeThreadId, setActiveThreadId] = useState<string>("thread-stripe");
+  const [activeThreadId, setActiveThreadId] = useState<string>("thread-main");
+  const [selectedCopilotModel, setSelectedCopilotModel] =
+    useState<CopilotModelSelection>("auto");
+  const [modelStatus, setModelStatus] = useState<ModelsStatusResponse | null>(null);
+  const [modelOptions, setModelOptions] = useState<CopilotModelOption[]>([]);
+  const [modelStatusLoading, setModelStatusLoading] = useState(false);
+  const [modelStatusError, setModelStatusError] = useState<string | null>(null);
+  const [lastUsedCopilotModel, setLastUsedCopilotModel] =
+    useState<MessageModelMeta | null>(null);
+  const [autoRequestFailed, setAutoRequestFailed] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [isBooting, setIsBooting] = useState(false);
@@ -122,9 +193,16 @@ export default function App() {
     null
   );
 
+  const isMountedRef = useRef(true);
   const bootTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const scanStepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const unlockedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanInFlightRef = useRef(false);
+  const roadmapInFlightRef = useRef(false);
+  const chatInFlightRef = useRef(false);
+  const modelStatusInFlightRef = useRef(false);
+  const scanCacheRef = useRef<Map<string, ResumeAnalysisResult>>(new Map());
+  const roadmapCacheRef = useRef<Map<string, CachedRoadmapPayload>>(new Map());
 
   const activeThread = threads.find((t) => t.id === activeThreadId) || threads[0];
 
@@ -154,12 +232,57 @@ export default function App() {
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       clearBootTimers();
       if (scanStepIntervalRef.current) clearInterval(scanStepIntervalRef.current);
       if (unlockedTimerRef.current) clearTimeout(unlockedTimerRef.current);
     };
   }, []);
+
+  const refreshModelStatus = async () => {
+    if (modelStatusInFlightRef.current) return;
+    modelStatusInFlightRef.current = true;
+    setModelStatusLoading(true);
+    setModelStatusError(null);
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const response = await fetch("/api/models/status", {
+        method: "GET",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error("Model status unavailable");
+      }
+      const data = (await response.json()) as Partial<ModelsStatusResponse> | null;
+      if (!data || !Array.isArray(data.copilotOptions) || !Array.isArray(data.models)) {
+        throw new Error("Model status unavailable");
+      }
+      if (!isMountedRef.current) return;
+      const validResponse = data as ModelsStatusResponse;
+      setModelStatus(validResponse);
+      setModelOptions(validResponse.copilotOptions);
+    } catch {
+      if (!isMountedRef.current) return;
+      setModelStatusError("Model status unavailable");
+    } finally {
+      clearTimeout(timeoutId);
+      modelStatusInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setModelStatusLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (appMode === "workspace" && activeTab === ActiveTab.COPILOT) {
+      void refreshModelStatus();
+    }
+  }, [appMode, activeTab]);
 
   useEffect(() => {
     if (appMode === "workspace" && activeTab === ActiveTab.INSIGHTS && pendingInsightsSection) {
@@ -215,17 +338,85 @@ export default function App() {
     unlockedTimerRef.current = setTimeout(() => setUnlockedMessage(null), 5000);
   };
 
+  const persistRecentTarget = (target: {
+    targetRole: string;
+    targetCompany: string;
+    experienceLevel?: string;
+  }) => {
+    const cleanRole = target.targetRole.trim();
+    const cleanCompany = target.targetCompany.trim();
+    const cleanLevel = (target.experienceLevel ?? "").trim();
+    if (!cleanRole || !cleanCompany) return;
+
+    const entry: CareerTargetProfile = {
+      id: `${cleanRole.toLowerCase()}::${cleanCompany.toLowerCase()}::${cleanLevel.toLowerCase()}`,
+      targetRole: cleanRole,
+      targetCompany: cleanCompany,
+      ...(cleanLevel ? { experienceLevel: cleanLevel } : {}),
+      savedAt: new Date().toISOString(),
+    };
+
+    setRecentTargets((prev) => {
+      const next = [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, 6);
+      try {
+        window.localStorage.setItem(RECENT_TARGETS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage availability errors
+      }
+      return next;
+    });
+  };
+
+  const handleSaveCareerTarget = (target: {
+    targetRole: string;
+    targetCompany: string;
+    experienceLevel?: string;
+  }) => {
+    const cleanRole = target.targetRole.trim();
+    const cleanCompany = target.targetCompany.trim();
+    const cleanLevel = (target.experienceLevel ?? "").trim();
+    if (!cleanRole || !cleanCompany) return;
+
+    setTargetRole(cleanRole);
+    setTargetCompany(cleanCompany);
+    setExperienceLevel(cleanLevel);
+    setTargetRoleInput(cleanRole);
+    if (scanNotice) setScanNotice(null);
+    persistRecentTarget({
+      targetRole: cleanRole,
+      targetCompany: cleanCompany,
+      experienceLevel: cleanLevel,
+    });
+  };
+
   const handleScanResume = async () => {
-    if (!resumeText.trim() || !targetRole.trim() || !targetCompany.trim()) return;
+    if (scanInFlightRef.current) return;
+    const trimmedResume = resumeText.trim();
+    const trimmedRole = targetRole.trim();
+    const trimmedCompany = targetCompany.trim();
+    if (!trimmedResume || !trimmedRole || !trimmedCompany) return;
+
+    const cacheKey = `${trimmedResume.replace(/\s+/g, " ")}::${trimmedRole.toLowerCase()}::${trimmedCompany.toLowerCase()}`;
+    const cachedResult = scanCacheRef.current.get(cacheKey);
+    if (cachedResult) {
+      setScanError(null);
+      setAnalysisResult(cachedResult);
+      setHasScannedResume(true);
+      handleUpdateResumeContext(cachedResult.strengthScore, cachedResult.recommendedSkills);
+      setScanNotice("Showing verified ATS results for your current resume and target.");
+      return;
+    }
 
     if (scanStepIntervalRef.current) {
       clearInterval(scanStepIntervalRef.current);
       scanStepIntervalRef.current = null;
     }
 
+    scanInFlightRef.current = true;
     setIsScanning(true);
     setScanStep(0);
     setScanError(null);
+    setScanNotice(null);
 
     scanStepIntervalRef.current = setInterval(() => {
       setScanStep((prev) => {
@@ -241,16 +432,23 @@ export default function App() {
     }, 1200);
 
     try {
-      const response = await fetch("/api/analyze-resume", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resumeText, targetRole, targetCompany }),
+      const { ok, status, data } = await fetchJsonWithTimeout("/api/analyze-resume", {
+        resumeText: trimmedResume,
+        targetRole: trimmedRole,
+        targetCompany: trimmedCompany,
       });
 
-      const data = await response.json().catch(() => null);
+      if (!isMountedRef.current) return;
 
-      if (!response.ok) {
-        throw new Error(data?.error || `ATS analysis failed (HTTP ${response.status}).`);
+      if (!ok) {
+        const errMsg =
+          typeof data?.error === "string" && data.error.trim()
+            ? data.error
+            : `AI service is temporarily unavailable (HTTP ${status}).`;
+        console.warn("[Resume scan] Request did not succeed:", errMsg);
+        // Preserve existing valid analysisResult / hasScannedResume / missingSkills on error
+        setScanError(errMsg);
+        return;
       }
 
       if (
@@ -262,12 +460,21 @@ export default function App() {
         !Array.isArray(data.recommendedSkills) ||
         typeof data.feedback !== "string"
       ) {
-        throw new Error("Received an invalid ATS analysis payload from the server.");
+        console.warn("[Resume scan] Invalid payload shape received.");
+        setScanError("We couldn't process the AI response. Please try again.");
+        return;
       }
 
+      scanCacheRef.current.set(cacheKey, data);
       setAnalysisResult(data);
       setHasScannedResume(true);
       handleUpdateResumeContext(data.strengthScore, data.recommendedSkills);
+      persistRecentTarget({
+        targetRole: trimmedRole,
+        targetCompany: trimmedCompany,
+        experienceLevel,
+      });
+
       const now = new Date();
       const dateKey = toLocalDateKey(now);
       const scanTime = now.toLocaleTimeString([], {
@@ -280,8 +487,8 @@ export default function App() {
           id: `scan-${Date.now()}`,
           dateKey,
           timestamp: scanTime,
-          targetRole,
-          targetCompany,
+          targetRole: trimmedRole,
+          targetCompany: trimmedCompany,
           matchScore: data.matchScore,
           strengthScore: data.strengthScore,
           keywordCount: data.atsKeywords.length,
@@ -294,7 +501,7 @@ export default function App() {
       recordActivity({
         type: "resume_analyzed",
         title: "Resume analyzed",
-        description: `${targetRole} at ${targetCompany}`,
+        description: `${trimmedRole} at ${trimmedCompany}`,
         intensity: data.matchScore >= 80 ? 4 : data.matchScore >= 60 ? 3 : 2,
         source: "resume",
         skillsAffected: recommendedSkillNames,
@@ -309,15 +516,22 @@ export default function App() {
         targetTab: ActiveTab.RESUME,
       });
     } catch (error) {
-      console.error("Resume scan error:", error);
-      setAnalysisResult(null);
-      setScanError(error instanceof Error ? error.message : "Failed to complete ATS scan.");
+      if (!isMountedRef.current) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "AI service is temporarily unavailable. Please try again shortly.";
+      console.warn("[Resume scan] Network or timeout failure:", errMsg);
+      setScanError(errMsg);
     } finally {
+      scanInFlightRef.current = false;
       if (scanStepIntervalRef.current) {
         clearInterval(scanStepIntervalRef.current);
         scanStepIntervalRef.current = null;
       }
-      setIsScanning(false);
+      if (isMountedRef.current) {
+        setIsScanning(false);
+      }
     }
   };
 
@@ -328,32 +542,50 @@ export default function App() {
     setCompletedMilestones(newCompleted);
 
     const targetStep = roadmap.find((s) => s.id === stepId);
-    if (nextValue && targetStep) {
-      const doneInStep = targetStep.milestones.filter(
-        (m) => !!newCompleted[`${targetStep.id}-${m}`]
-      ).length;
-      const totalInStep = targetStep.milestones.length;
-      const isStepDoneNow = doneInStep === totalInStep;
-      recordActivity({
-        type: "milestone_completed",
-        title: "Milestone completed",
-        description: milestone,
-        intensity: isStepDoneNow ? 4 : 2,
-        source: "roadmap",
-        roadmapPhase: targetStep.title,
-        milestone,
-        metrics: [
-          { label: "Phase Progress", value: `${doneInStep}/${totalInStep}` },
-          { label: "Phase Status", value: isStepDoneNow ? "Completed" : "Active" },
-        ],
-        evidence: [`Completed in ${targetStep.title} (${targetStep.role})`],
-        impact: isStepDoneNow
-          ? `Completed ${targetStep.title} & progressed roadmap`
-          : `Advanced ${targetStep.title} (${doneInStep}/${totalInStep} milestones)`,
-        nextActionLabel: "View Roadmap Timeline",
-        targetTab: ActiveTab.INSIGHTS,
-        insightsSection: "roadmap",
-      });
+    if (targetStep) {
+      if (nextValue) {
+        const doneInStep = targetStep.milestones.filter(
+          (m) => !!newCompleted[`${targetStep.id}-${m}`]
+        ).length;
+        const totalInStep = targetStep.milestones.length;
+        const isStepDoneNow = doneInStep === totalInStep;
+        setCompletedMilestoneHistory((prev) =>
+          prev.includes(milestone) ? prev : [...prev, milestone]
+        );
+        recordActivity({
+          type: "milestone_completed",
+          title: `${milestone} completed`,
+          description: targetStep.title,
+          intensity: isStepDoneNow ? 4 : 2,
+          source: "roadmap",
+          roadmapPhase: targetStep.title,
+          milestone,
+          ...(targetStep.competency ? { skillsAffected: [targetStep.competency] } : {}),
+          metrics: [
+            { label: "Phase Progress", value: `${doneInStep}/${totalInStep}` },
+            { label: "Phase Status", value: isStepDoneNow ? "Completed" : "Active" },
+          ],
+          evidence: [`Completed in ${targetStep.title} (${targetStep.role})`],
+          impact: isStepDoneNow
+            ? `Completed ${targetStep.title} & progressed roadmap`
+            : `Advanced ${targetStep.title} (${doneInStep}/${totalInStep} milestones)`,
+          nextActionLabel: "View Roadmap Timeline",
+          targetTab: ActiveTab.INSIGHTS,
+          insightsSection: "roadmap",
+        });
+      } else {
+        setCompletedMilestoneHistory((prev) => prev.filter((item) => item !== milestone));
+        setCareerActivities((prev) =>
+          prev.filter(
+            (ev) =>
+              !(
+                ev.type === "milestone_completed" &&
+                ev.milestone === milestone &&
+                ev.roadmapPhase === targetStep.title
+              )
+          )
+        );
+      }
     }
 
     const updatedRoadmap = roadmap.map((step, idx) => {
@@ -386,102 +618,332 @@ export default function App() {
   };
 
   const handleGenerateRoadmap = async () => {
-    if (!currentRoleInput.trim() || !targetRoleInput.trim()) return;
+    if (roadmapInFlightRef.current) return;
 
+    const trimmedTarget = targetRoleInput.trim();
+    const trimmedCurrent = currentRoleInput.trim();
+    const trimmedResume = resumeText.trim();
+    const hasSubstantiveResume = trimmedResume.length >= 80;
+    const hasAtsEvidence = Boolean(hasScannedResume && analysisResult);
+
+    if (!trimmedTarget || (!hasSubstantiveResume && !hasAtsEvidence)) {
+      const missingEvidence: string[] = [];
+      if (!trimmedTarget) {
+        missingEvidence.push("Target role objective");
+      }
+      if (!hasSubstantiveResume && !hasAtsEvidence) {
+        missingEvidence.push(
+          "Resume text or uploaded PDF (at least 80 characters describing your experience and skills)"
+        );
+      }
+      if (!trimmedCurrent) {
+        missingEvidence.push("Current role or position");
+      }
+      if (!experienceLevel.trim()) {
+        missingEvidence.push("Experience level (e.g., Junior, Mid-Level, Senior, Staff)");
+      }
+      if (!hasAtsEvidence) {
+        missingEvidence.push("Optional but recommended: Baseline ATS scan in Resume");
+      }
+      setRoadmapError(null);
+      setRoadmapInsufficientEvidence({
+        message: "Your roadmap needs more career evidence before it can be personalized.",
+        missingEvidence,
+      });
+      return;
+    }
+
+    const activeCheckedMilestones = roadmap.flatMap((step) =>
+      step.milestones.filter((m) => !!completedMilestones[`${step.id}-${m}`])
+    );
+    const allCompletedMilestones = Array.from(
+      new Set([...completedMilestoneHistory, ...activeCheckedMilestones])
+    );
+
+    const roadmapCacheKey = JSON.stringify({
+      currentRole: trimmedCurrent.toLowerCase(),
+      targetRole: trimmedTarget.toLowerCase(),
+      targetCompany: targetCompany.trim().toLowerCase(),
+      experienceLevel: experienceLevel.trim().toLowerCase(),
+      resumeText: trimmedResume.replace(/\s+/g, " "),
+      atsScore: hasScannedResume && analysisResult ? analysisResult.matchScore : null,
+      atsKeywords: hasScannedResume && analysisResult ? analysisResult.atsKeywords : [],
+      completedMilestones: [...allCompletedMilestones].sort(),
+    });
+
+    const cachedRoadmap = roadmapCacheRef.current.get(roadmapCacheKey);
+    if (cachedRoadmap) {
+      setRoadmapError(null);
+      setRoadmapInsufficientEvidence(null);
+      setRoadmap(cachedRoadmap.phases);
+      setRoadmapMetadata({
+        targetRole: cachedRoadmap.targetRole || trimmedTarget,
+        targetCompany: cachedRoadmap.targetCompany || targetCompany.trim() || undefined,
+        targetLevel: cachedRoadmap.targetLevel || experienceLevel.trim() || undefined,
+        overallReadiness: cachedRoadmap.overallReadiness || "",
+        competencyAreas: cachedRoadmap.competencyAreas,
+        completedWorkSummary: cachedRoadmap.completedWorkSummary,
+        generatedAt: cachedRoadmap.generatedAt,
+      });
+      setHasGeneratedRoadmap(true);
+      showUnlockedBanner(
+        "Roadmap already matches your current resume, target, and completed milestones."
+      );
+      return;
+    }
+
+    roadmapInFlightRef.current = true;
     setIsGeneratingRoadmap(true);
     setRoadmapError(null);
+    setRoadmapInsufficientEvidence(null);
     setUnlockedMessage(null);
     try {
-      const response = await fetch("/api/roadmap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ currentRole: currentRoleInput, targetRole: targetRoleInput }),
+      const { ok, status, data } = await fetchJsonWithTimeout("/api/roadmap", {
+        currentRole: trimmedCurrent,
+        targetRole: trimmedTarget,
+        targetCompany: targetCompany.trim(),
+        experienceLevel: experienceLevel.trim(),
+        resumeText: trimmedResume,
+        hasScannedResume,
+        analysisResult: hasScannedResume ? analysisResult : undefined,
+        completedMilestones: allCompletedMilestones,
       });
 
-      const data = await response.json().catch(() => null);
+      if (!isMountedRef.current) return;
 
-      if (!response.ok) {
-        throw new Error(data?.error || `Roadmap generation failed (HTTP ${response.status}).`);
+      if (status === 422 && data?.insufficientEvidence) {
+        setRoadmapInsufficientEvidence({
+          message:
+            typeof data.message === "string"
+              ? data.message
+              : "Your roadmap needs more career evidence before it can be personalized.",
+          missingEvidence: Array.isArray(data.missingEvidence) ? data.missingEvidence : [],
+        });
+        return;
       }
 
-      if (!Array.isArray(data) || data.length === 0) {
-        throw new Error("Received an invalid roadmap payload from the server.");
+      if (!ok) {
+        const errMsg =
+          typeof data?.error === "string" && data.error.trim()
+            ? data.error
+            : `AI service is temporarily unavailable (HTTP ${status}).`;
+        console.warn("[Roadmap generation] Request did not succeed:", errMsg);
+        // Existing roadmap / milestones remain preserved
+        setRoadmapError(errMsg);
+        return;
       }
 
-      setRoadmap(data);
+      if (
+        !data ||
+        !Array.isArray(data.phases) ||
+        data.phases.length === 0 ||
+        !Array.isArray(data.competencyAreas)
+      ) {
+        console.warn("[Roadmap generation] Invalid payload shape received.");
+        setRoadmapError("We couldn't process the AI response. Please try again.");
+        return;
+      }
+
+      roadmapCacheRef.current.set(roadmapCacheKey, data);
+      setRoadmap(data.phases);
+      setRoadmapMetadata({
+        targetRole: data.targetRole || trimmedTarget,
+        targetCompany: data.targetCompany || targetCompany.trim() || undefined,
+        targetLevel: data.targetLevel || experienceLevel.trim() || undefined,
+        overallReadiness: data.overallReadiness || "",
+        competencyAreas: data.competencyAreas,
+        completedWorkSummary: data.completedWorkSummary,
+        generatedAt: data.generatedAt || new Date().toISOString(),
+      });
+      setCompletedMilestoneHistory(allCompletedMilestones);
       setCompletedMilestones({});
       setHasGeneratedRoadmap(true);
-      showUnlockedBanner(`Dynamic Roadmap compiled for ${targetRoleInput}!`);
-      const totalMilestonesCount = data.reduce(
+      showUnlockedBanner(`Dynamic Roadmap compiled for ${trimmedTarget}!`);
+
+      const totalMilestonesCount = data.phases.reduce(
         (acc: number, p: RoadmapStep) => acc + (p.milestones?.length ?? 0),
         0
       );
+      const gapCount = data.competencyAreas.filter(
+        (c: { status: string }) => c.status === "gap" || c.status === "partial"
+      ).length;
+      const topGapNames = data.competencyAreas
+        .filter((c: { status: string }) => c.status === "gap" || c.status === "partial")
+        .slice(0, 3)
+        .map((c: { competency: string }) => c.competency);
+
       recordActivity({
         type: "roadmap_generated",
         title: "Career roadmap generated",
-        description: `${currentRoleInput} → ${targetRoleInput}`,
+        description: `${trimmedCurrent || "Resume Profile"} → ${trimmedTarget}`,
         intensity: 3,
         source: "roadmap",
+        ...(topGapNames.length > 0 ? { skillsAffected: topGapNames } : {}),
         metrics: [
-          { label: "Structure", value: `${data.length} Milestone Sets` },
+          { label: "Phases", value: `${data.phases.length}` },
           { label: "Milestones", value: `${totalMilestonesCount}` },
+          { label: "Gaps Targeted", value: `${gapCount}` },
         ],
         evidence: [
-          `Compiled ${totalMilestonesCount} actionable milestones for ${targetRoleInput}`,
+          `Compiled ${totalMilestonesCount} evidence-backed milestones for ${trimmedTarget}`,
         ],
-        impact: `Structured personalized transition plan toward ${targetRoleInput}`,
+        impact: `Structured gap-driven transition plan toward ${trimmedTarget}`,
         nextActionLabel: "Open Career Roadmap",
         targetTab: ActiveTab.INSIGHTS,
         insightsSection: "roadmap",
       });
     } catch (error) {
-      console.error("Roadmap generation error:", error);
-      setRoadmapError(
-        error instanceof Error ? error.message : "Failed to generate custom roadmap."
-      );
+      if (!isMountedRef.current) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "AI service is temporarily unavailable. Please try again shortly.";
+      console.warn("[Roadmap generation] Network or timeout failure:", errMsg);
+      setRoadmapError(errMsg);
     } finally {
-      setIsGeneratingRoadmap(false);
+      roadmapInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsGeneratingRoadmap(false);
+      }
     }
   };
 
   const requestCopilotReply = async (conversationMessages: Message[], queryText: string) => {
+    if (chatInFlightRef.current) return;
+
+    chatInFlightRef.current = true;
     setChatError(null);
     setIsGenerating(true);
 
+    const targetThreadId = activeThreadId;
+    const targetThreadTitle = activeThread.title;
+
+    const totalMilestones = roadmap.reduce((acc, step) => acc + step.milestones.length, 0);
+    const completedCount = roadmap.reduce(
+      (acc, step) =>
+        acc + step.milestones.filter((m) => !!completedMilestones[`${step.id}-${m}`]).length,
+      0
+    );
+    const activePhase =
+      roadmap.find((s) => s.status === "active") ||
+      roadmap.find((s) => s.status !== "completed") ||
+      null;
+    const nextMilestone =
+      activePhase?.milestones.find((m) => !completedMilestones[`${activePhase.id}-${m}`]) || null;
+
+    const copilotContext = {
+      hasScannedResume,
+      ...(hasScannedResume && analysisResult
+        ? {
+            atsMatchScore: analysisResult.matchScore,
+            resumeStrength: analysisResult.strengthScore,
+            missingKeywords: analysisResult.atsKeywords.slice(0, 12),
+            ...(analysisResult.feedback?.trim()
+              ? { atsFeedback: analysisResult.feedback.trim().slice(0, 1000) }
+              : {}),
+            ...(analysisResult.suggestedBulletPoints?.length > 0
+              ? { atsSuggestedBullets: analysisResult.suggestedBulletPoints.slice(0, 5) }
+              : {}),
+          }
+        : {}),
+      missingSkills: hasScannedResume ? missingSkills : [],
+      ...(roadmapMetadata?.competencyAreas?.length
+        ? {
+            competencyEvidence: roadmapMetadata.competencyAreas.slice(0, 10).map((c) => ({
+              competency: c.competency,
+              status: c.status,
+              currentEvidence: c.currentEvidence,
+            })),
+          }
+        : {}),
+      ...(targetRole.trim() ? { targetRole: targetRole.trim() } : {}),
+      ...(targetCompany.trim() ? { targetCompany: targetCompany.trim() } : {}),
+      ...(experienceLevel.trim() ? { experienceLevel: experienceLevel.trim() } : {}),
+      ...(roadmap.length > 0
+        ? {
+            roadmapProgress: {
+              completedMilestones: completedCount,
+              totalMilestones,
+              ...(nextMilestone ? { nextMilestone } : {}),
+            },
+          }
+        : {}),
+      ...(resumeText.trim()
+        ? { resumeExcerpt: resumeText.trim().slice(0, 2500) }
+        : {}),
+      activeTab,
+    };
+
     try {
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: conversationMessages,
-          context: {
-            resumeStrength,
-            missingSkills,
-            activeTab,
-          },
-        }),
+      const { ok, status, data } = await fetchJsonWithTimeout("/api/chat", {
+        messages: conversationMessages,
+        context: copilotContext,
+        model: selectedCopilotModel,
       });
 
-      const data = await response.json().catch(() => null);
+      if (!isMountedRef.current) return;
 
-      if (!response.ok) {
-        throw new Error(data?.error || `Failed to consult Aura AI core (HTTP ${response.status}).`);
+      if (!ok) {
+        const errMsg =
+          typeof data?.error === "string" && data.error.trim()
+            ? data.error
+            : `AI service is temporarily unavailable (HTTP ${status}).`;
+        console.warn("[Copilot] Request did not succeed:", errMsg);
+        setChatError(errMsg);
+        if (selectedCopilotModel === "auto") {
+          setAutoRequestFailed(true);
+          setLastUsedCopilotModel((prev) => (prev?.requestedModel === "auto" ? null : prev));
+        }
+        void refreshModelStatus();
+        return;
       }
 
       if (!data || typeof data.text !== "string" || !data.text.trim()) {
-        throw new Error("Aura AI returned an empty or invalid response.");
+        console.warn("[Copilot] Empty or invalid response received.");
+        setChatError("We couldn't process the AI response. Please try again.");
+        if (selectedCopilotModel === "auto") {
+          setAutoRequestFailed(true);
+          setLastUsedCopilotModel((prev) => (prev?.requestedModel === "auto" ? null : prev));
+        }
+        return;
       }
+
+      const isKnownModelId = (val: unknown): val is GeminiModelId =>
+        val === "gemini-3.8-flash" ||
+        val === "gemini-3.6-flash" ||
+        val === "gemini-3.1-flash-lite" ||
+        val === "gemini-2.5-flash";
+
+      const modelMeta: MessageModelMeta | undefined = isKnownModelId(data.modelUsed)
+        ? {
+            modelUsed: data.modelUsed,
+            requestedModel:
+              data.requestedModel === "auto" || isKnownModelId(data.requestedModel)
+                ? data.requestedModel
+                : selectedCopilotModel,
+            fallbackUsed: Boolean(data.fallbackUsed),
+          }
+        : undefined;
+
+      if (modelMeta) {
+        setLastUsedCopilotModel(modelMeta);
+        if (modelMeta.requestedModel === "auto") {
+          setAutoRequestFailed(false);
+        }
+      }
+      void refreshModelStatus();
 
       const newBotMessage: Message = {
         id: `msg-bot-${Date.now()}`,
         sender: "assistant",
         text: data.text,
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        ...(modelMeta ? { modelMeta } : {}),
       };
 
       setThreads((prevThreads) =>
         prevThreads.map((thread) => {
-          if (thread.id === activeThreadId) {
+          if (thread.id === targetThreadId) {
             return {
               ...thread,
               messages: [...thread.messages, newBotMessage],
@@ -497,31 +959,49 @@ export default function App() {
         description: queryText,
         intensity: 2,
         source: "copilot",
-        skillsAffected: missingSkills.slice(0, 3).map((s) => s.name),
+        ...(hasScannedResume && missingSkills.length > 0
+          ? { skillsAffected: missingSkills.slice(0, 3).map((s) => s.name) }
+          : {}),
         metrics: [
-          { label: "Thread", value: activeThread.title },
+          { label: "Thread", value: targetThreadTitle },
           ...(hasScannedResume
             ? [{ label: "Resume Strength", value: `${resumeStrength}%` }]
             : []),
         ],
         evidence: [`Query: ${queryText.slice(0, 80)}${queryText.length > 80 ? "…" : ""}`],
-        impact: `Generated strategy response inside "${activeThread.title}"`,
+        impact: `Generated strategy response inside "${targetThreadTitle}"`,
         nextActionLabel: "Continue in Copilot",
         targetTab: ActiveTab.COPILOT,
       });
     } catch (error) {
-      console.error("Chat error:", error);
-      setChatError(error instanceof Error ? error.message : "Failed to consult Aura AI core.");
+      if (!isMountedRef.current) return;
+      const errMsg =
+        error instanceof Error
+          ? error.message
+          : "AI service is temporarily unavailable. Please try again shortly.";
+      console.warn("[Copilot] Network or timeout failure:", errMsg);
+      setChatError(errMsg);
+      if (selectedCopilotModel === "auto") {
+        setAutoRequestFailed(true);
+        setLastUsedCopilotModel((prev) => (prev?.requestedModel === "auto" ? null : prev));
+      }
+      void refreshModelStatus();
     } finally {
-      setIsGenerating(false);
+      chatInFlightRef.current = false;
+      if (isMountedRef.current) {
+        setIsGenerating(false);
+      }
     }
   };
 
   const handleSendMessage = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || chatInFlightRef.current || isGenerating) return;
+
     const newUserMessage: Message = {
       id: `msg-${Date.now()}`,
       sender: "user",
-      text,
+      text: trimmed,
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
@@ -538,11 +1018,11 @@ export default function App() {
     });
 
     setThreads(updatedThreads);
-    await requestCopilotReply(conversationMessages, text);
+    await requestCopilotReply(conversationMessages, trimmed);
   };
 
   const handleRetryLastChat = async () => {
-    if (isGenerating || activeThread.messages.length === 0) return;
+    if (chatInFlightRef.current || isGenerating || activeThread.messages.length === 0) return;
     const lastUserMessage = [...activeThread.messages]
       .reverse()
       .find((m) => m.sender === "user");
@@ -560,16 +1040,9 @@ export default function App() {
     const newId = `thread-${Date.now()}`;
     const newThread: ChatThread = {
       id: newId,
-      title: `Query Thread #${threads.length + 1}`,
+      title: `Strategy Thread #${threads.length + 1}`,
       created: new Date().toISOString().split("T")[0],
-      messages: [
-        {
-          id: `msg-${Date.now()}`,
-          sender: "assistant",
-          text: "I have initialized a clean thinking workspace. How can I help strategize your technical career trajectory today?",
-          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        },
-      ],
+      messages: [],
     };
     setThreads([newThread, ...threads]);
     setActiveThreadId(newId);
@@ -584,7 +1057,7 @@ export default function App() {
     bootTimersRef.current = [
       setTimeout(() => setBootText("MOUNTING_ATS_SEARCH_COGNITION... 34%"), 400),
       setTimeout(() => setBootText("MAPPING_CAREER_GAPS_MATRIX_V3... 68%"), 800),
-      setTimeout(() => setBootText("STABILIZING_GEMINI_REASONING_PIPELINE... 92%"), 1200),
+      setTimeout(() => setBootText("INITIALIZING_CAREER_REASONING_ENGINE... 92%"), 1200),
       setTimeout(() => setBootText("SYSTEM_BOOT_COMPLETE_ONLINE"), 1500),
       setTimeout(() => {
         setIsBooting(false);
@@ -624,16 +1097,6 @@ export default function App() {
                   Aura AI
                 </span>
               </div>
-
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => navigateToTab(ActiveTab.EXPLORE)}
-                  className="glass-control px-4 py-2 rounded-xl font-label-md text-xs font-semibold text-on-surface hover:text-secondary cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-secondary/60"
-                >
-                  Open Workspace
-                </button>
-              </div>
             </div>
           </header>
 
@@ -658,56 +1121,25 @@ export default function App() {
                   Architect Your Future with <span className="text-gradient">AI Precision.</span>
                 </h1>
                 <p className="font-body-lg text-sm md:text-base text-on-surface-variant mb-10 max-w-2xl mx-auto leading-relaxed">
-                  The premium career navigator for the elite tech workforce. Analyze your trajectory, adapt to market shifts, and advance with data-driven insights.
+                  An intelligent career navigator for the modern tech workforce. Analyze your trajectory, identify opportunities, and move forward with data-driven insights.
                 </p>
 
-                <div className="flex flex-col sm:flex-row gap-4 w-full sm:w-auto">
+                <div className="flex justify-center w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={handleInitializeCore}
-                    className="magnetic-btn px-8 py-3.5 rounded-xl font-label-md text-sm text-on-primary font-semibold shadow-glow flex items-center justify-center gap-2 group cursor-pointer"
+                    className="magnetic-btn px-8 py-3.5 rounded-xl font-label-md text-sm text-on-primary font-semibold shadow-glow flex items-center justify-center gap-2 group cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Initialize Core
                     <span className="group-hover:translate-x-1 transition-transform material-symbols-outlined text-sm font-bold">
                       arrow_forward
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateToTab(ActiveTab.INSIGHTS, { insightsSection: "roadmap" })}
-                    className="glass-panel px-8 py-3.5 rounded-xl font-label-md text-sm text-on-surface hover:text-secondary hover:bg-white/5 transition-all duration-300 flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <span className="material-symbols-outlined text-secondary text-base">
-                      play_circle
-                    </span>
-                    View Roadmaps
-                  </button>
                 </div>
               </div>
             </section>
           </main>
 
-          {/* Clean Minimal Landing Footer */}
-          <footer className="bg-surface-container-lowest/90 w-full py-8 border-t border-white/[0.06] mt-auto relative z-20">
-            <div className="flex flex-col md:flex-row justify-between items-center px-margin-mobile md:px-margin-desktop max-w-container-max mx-auto gap-4">
-              <div className="font-headline-lg text-base font-bold text-primary">Aura AI</div>
-              <div className="font-body-md text-xs text-on-surface-variant text-center">
-                © 2026 Aura AI. Precision Career Intelligence.
-              </div>
-              <nav aria-label="Workspace shortcuts" className="flex gap-5 flex-wrap justify-center">
-                {Object.values(ActiveTab).map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    onClick={() => navigateToTab(tab)}
-                    className="font-body-md text-xs text-on-surface-variant hover:text-secondary transition-colors cursor-pointer"
-                  >
-                    {tab}
-                  </button>
-                ))}
-              </nav>
-            </div>
-          </footer>
         </div>
       ) : (
         /* LAYER 2: PERSISTENT CAREER WORKSPACE SHELL */
@@ -733,8 +1165,10 @@ export default function App() {
               onChangeTargetCompany={setTargetCompany}
               experienceLevel={experienceLevel}
               onChangeExperienceLevel={setExperienceLevel}
+              recentTargets={recentTargets}
+              onSaveCareerTarget={handleSaveCareerTarget}
               threads={threads}
-              careerActivities={combinedCareerActivities}
+              careerActivities={careerActivities}
               scanHistory={scanHistory}
               onNavigate={navigateToTab}
             />
@@ -743,21 +1177,37 @@ export default function App() {
           {activeTab === ActiveTab.RESUME && (
             <ResumeWorkspace
               resumeText={resumeText}
-              onChangeResumeText={setResumeText}
+              onChangeResumeText={(val) => {
+                setResumeText(val);
+                if (scanNotice) setScanNotice(null);
+              }}
               targetRole={targetRole}
-              onChangeTargetRole={setTargetRole}
+              onChangeTargetRole={(val) => {
+                setTargetRole(val);
+                setTargetRoleInput(val);
+                if (scanNotice) setScanNotice(null);
+              }}
               targetCompany={targetCompany}
-              onChangeTargetCompany={setTargetCompany}
+              onChangeTargetCompany={(val) => {
+                setTargetCompany(val);
+                if (scanNotice) setScanNotice(null);
+              }}
               experienceLevel={experienceLevel}
               onChangeExperienceLevel={setExperienceLevel}
+              recentTargets={recentTargets}
+              onSelectRecentTarget={handleSaveCareerTarget}
               isScanning={isScanning}
               scanStep={scanStep}
               analysisResult={analysisResult}
               scanError={scanError}
+              scanNotice={scanNotice}
               hasScannedResume={hasScannedResume}
               scanHistory={scanHistory}
+              uploadedResumeFile={uploadedResumeFile}
+              onChangeUploadedResumeFile={setUploadedResumeFile}
               onRunScan={handleScanResume}
               onDismissError={() => setScanError(null)}
+              onDismissNotice={() => setScanNotice(null)}
               onNavigate={navigateToTab}
             />
           )}
@@ -773,13 +1223,26 @@ export default function App() {
               historyThreads={threads}
               currentScore={resumeStrength}
               hasScannedResume={hasScannedResume}
+              analysisResult={analysisResult}
               missingSkills={missingSkills}
               targetRole={targetRole}
               targetCompany={targetCompany}
+              experienceLevel={experienceLevel}
+              roadmap={roadmap}
+              completedMilestones={completedMilestones}
+              onNavigate={navigateToTab}
               onNavigateToResume={() => navigateToTab(ActiveTab.RESUME)}
               onSelectThread={handleSelectThread}
               activeThreadId={activeThreadId}
               onNewThread={handleNewThread}
+              selectedModel={selectedCopilotModel}
+              onSelectModel={setSelectedCopilotModel}
+              modelOptions={modelStatus?.copilotOptions ?? modelOptions}
+              modelStatusLoading={modelStatusLoading}
+              modelStatusError={modelStatusError}
+              lastUsedModel={lastUsedCopilotModel}
+              autoRequestFailed={autoRequestFailed}
+              onRefreshModelStatus={() => void refreshModelStatus()}
               isCompact={false}
             />
           )}
@@ -789,17 +1252,25 @@ export default function App() {
               skills={skills}
               missingSkills={missingSkills}
               roadmap={roadmap}
+              roadmapMetadata={roadmapMetadata}
+              roadmapInsufficientEvidence={roadmapInsufficientEvidence}
               completedMilestones={completedMilestones}
+              completedMilestoneHistory={completedMilestoneHistory}
               currentRoleInput={currentRoleInput}
               onChangeCurrentRoleInput={setCurrentRoleInput}
               targetRoleInput={targetRoleInput}
               onChangeTargetRoleInput={setTargetRoleInput}
+              targetCompany={targetCompany}
+              experienceLevel={experienceLevel}
+              onChangeExperienceLevel={setExperienceLevel}
+              resumeText={resumeText}
               isGeneratingRoadmap={isGeneratingRoadmap}
               unlockedMessage={unlockedMessage}
               roadmapError={roadmapError}
               hasScannedResume={hasScannedResume}
+              hasGeneratedRoadmap={hasGeneratedRoadmap}
               analysisResult={analysisResult}
-              careerActivities={combinedCareerActivities}
+              careerActivities={careerActivities}
               onDismissError={() => setRoadmapError(null)}
               onToggleMilestone={handleToggleMilestone}
               onGenerateRoadmap={handleGenerateRoadmap}
